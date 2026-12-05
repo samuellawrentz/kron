@@ -220,6 +220,12 @@ fn add_rejects_invalid_schedule_and_name() {
         k.fail(&["add", "not a schedule", "echo"])
             .contains("invalid schedule")
     );
+    // A typo'd cron expression must be rejected, not reinterpreted as English
+    // (english-to-cron turns "60 2 * * *" into "every minute").
+    assert!(
+        k.fail(&["add", "60 2 * * *", "echo"])
+            .contains("invalid schedule")
+    );
     assert!(
         k.fail(&["add", "* * * * *", "-n", "bad name", "echo"])
             .contains("invalid job name")
@@ -255,6 +261,21 @@ fn job_lookup_by_id_prefix_and_name() {
     assert!(k.ok(&["run", &id[..4]]).contains("found-it"));
     assert!(k.ok(&["run", "named"]).contains("found-it"));
     assert!(k.fail(&["run", "nope"]).contains("not found"));
+}
+
+#[test]
+fn exact_name_beats_id_prefix() {
+    // Names made of hex chars (e.g. "a", "beef") used to be shadowed by any job
+    // whose random id started with them.
+    let k = Kron::new();
+    let named = k.add(&["0 2 * * *", "-n", "a", "echo named-a"]);
+    for _ in 0..40 {
+        k.add(&["0 2 * * *", "echo other"]);
+    }
+    let out = k.ok(&["run", "a"]);
+    assert!(out.contains("named-a"), "{out}");
+    assert!(k.ok(&["history", "a"]).contains("success"));
+    assert!(k.ok(&["run", &named]).contains("named-a"));
 }
 
 // ---------------------------------------------------------------------------
@@ -380,8 +401,14 @@ fn history_and_logs_navigation() {
 
     k.add(&["0 2 * * *", "-n", "ja", "echo run-a"]);
     k.add(&["0 2 * * *", "-n", "jb", "echo run-b"]);
-    assert!(k.ok(&["history", "ja"]).contains("No runs recorded for 'ja'"));
-    assert!(k.fail(&["logs", "ja"]).contains("no runs recorded for 'ja'"));
+    assert!(
+        k.ok(&["history", "ja"])
+            .contains("No runs recorded for 'ja'")
+    );
+    assert!(
+        k.fail(&["logs", "ja"])
+            .contains("no runs recorded for 'ja'")
+    );
 
     k.ok(&["run", "ja"]);
     std::thread::sleep(Duration::from_millis(20));
@@ -742,9 +769,14 @@ fn daemon_background_start_stop_restart() {
             .contains("is the daemon running")
     );
 
+    assert!(k.ok(&["daemon", "status"]).contains("not running"));
     let out = k.ok(&["daemon", "start"]);
     assert!(out.contains("kron daemon started (pid"), "{out}");
     let pid = read_pid(&k.pid_file()).unwrap();
+    assert!(
+        k.ok(&["daemon", "status"])
+            .contains(&format!("running (pid {pid})"))
+    );
 
     assert!(k.fail(&["daemon", "start"]).contains("already running"));
     assert!(
@@ -774,6 +806,38 @@ fn daemon_background_start_stop_restart() {
         !k.ok(&["add", "0 2 * * *", "echo"])
             .contains("Daemon notified")
     );
+}
+
+#[test]
+fn stale_pid_file_never_signals_a_stranger() {
+    // A PID file left by a crashed daemon may name a PID now owned by an
+    // unrelated process. stop must not SIGTERM it and add must not SIGHUP it.
+    let _serial = DAEMON_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let k = Kron::new();
+    let mut stranger = Daemon(Command::new("sleep").arg("30").spawn().unwrap());
+    std::fs::create_dir_all(k.data_dir()).unwrap();
+    std::fs::write(k.pid_file(), stranger.0.id().to_string()).unwrap();
+
+    assert!(
+        k.fail(&["daemon", "stop"])
+            .contains("is the daemon running")
+    );
+    assert!(
+        !k.ok(&["add", "0 2 * * *", "echo"])
+            .contains("Daemon notified")
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        stranger.0.try_wait().unwrap().is_none(),
+        "unrelated process was signalled"
+    );
+
+    // And a daemon starts fine over the stale file.
+    let out = k.ok(&["daemon", "start"]);
+    assert!(out.contains("kron daemon started"), "{out}");
+    k.ok(&["daemon", "stop"]);
 }
 
 /// The full loop: daemon fires due jobs, records them, alerts on failure,
