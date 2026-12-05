@@ -6,55 +6,41 @@ kron is a modern cron replacement in Rust — CLI-first, single binary. It solve
 
 ## Architecture
 
-Three-crate workspace:
+One crate (`kron`), one binary. See `CLAUDE.md` for the module map.
 
-- `kron-store` — SQLite storage layer (rusqlite, bundled). Handles job records and run history.
-- `kron-core` — Core engine: TOML config parsing, async command runner with timeout, scheduler daemon with overlap prevention.
-- `kron-cli` — clap-based CLI binary with 8 subcommands: `add`, `list`, `status`, `history`, `logs`, `run`, `remove`, `daemon`.
-
-Dependency direction: `kron-cli` → `kron-core` → `kron-store`
+- `commands/` — thin CLI handlers; all user-visible output lives here.
+- `config.rs` — job files (`<id>.toml` + `<id>.sh`), alert providers, retention, paths.
+- `runner.rs` — `execute` (login shell, timeout kills the process group) and `run_and_record`, shared by `kron run` and the daemon.
+- `scheduler.rs` — daemon loop: sleeps until the next due minute, fires on the first wake in each new minute, reloads/prunes/checks `on_silence` every 60s, handles SIGHUP/SIGTERM.
+- `store.rs` — run history only; migrations tracked with `PRAGMA user_version` (never edit existing entries).
 
 ## Key Design Decisions
 
-- **TOML is the single source of truth** for job definitions (`~/.config/kron/jobs/*.toml`). SQLite stores only run history.
+- **TOML is the single source of truth** for job definitions (`~/.config/kron/jobs/*.toml`). The `.sh` next to it is what runs and wins over the TOML `command`. SQLite stores only run history.
 - **Own daemon** (not wrapping system crontab) — full control over scheduling, output capture, timeout, overlap prevention.
-- **XDG directories** — config in `~/.config/kron/`, data in `~/.local/share/kron/`.
-- **No unsafe code** — `unsafe_code = "forbid"` at workspace level.
+- **Daemon liveness = PID-file lock.** The daemon holds an exclusive `flock` on `daemon.pid`; callers probe the lock instead of trusting the PID (which may be stale).
+- **Job lookup order:** exact id → exact name → unique id prefix.
+- **Secrets on disk are owner-only** (0600 files, 0700 dirs): job TOML/scripts, alerts, database.
+- **Unix only.** Signals, process groups and flock are used directly.
+- **No unsafe code** — `unsafe_code = "forbid"`.
 
 ## Development Commands
 
 ```bash
-cargo build                 # Build all crates
-cargo test                  # Run all tests
-cargo clippy --all-targets  # Lint (pedantic, zero warnings)
-cargo fmt --check           # Format check
-cargo run -- <cmd>          # Run CLI in dev mode
+cargo build
+cargo test                  # unit tests + tests/cli.rs (~60s: one test waits for real cron minutes)
+cargo test -- --skip daemon_runs   # fast loop (~2s)
+cargo clippy --all-targets  # pedantic, zero warnings
+cargo fmt --check
 ```
 
 ## Testing
 
-- Pre-commit hook runs fmt + clippy + tests
-- `kron-store`: 7 tests (CRUD, duplicates, run history, update_run errors)
-- `kron-core`: 12 tests (config serialization, command execution, timeout, scheduler shutdown, duration parsing)
-- `kron-cli`: 0 integration tests (planned with `assert_cmd`)
+- `tests/cli.rs` is the safety net: it drives the real binary with `$HOME` pointed at a temp dir, covering every command, alerts (local webhook sink), crontab import (fake `crontab` on `PATH`) and the daemon end to end. Prefer adding behaviour tests there.
+- Unit tests cover pure logic only: parsers, schedule resolution, quoting, store queries, sleep computation.
+- Tests must never touch the real `~/.config` or `~/.local/share`.
 
 ## Error Handling
 
-- Library crates (`kron-store`, `kron-core`): `thiserror` with typed error enums
-- Binary crate (`kron-cli`): `anyhow` with `.context()` for user-facing messages
-- No `.unwrap()` in production code (clippy enforced)
-
-## Async Patterns
-
-- `tokio` runtime with `spawn_blocking` for all SQLite and filesystem I/O
-- `std::sync::Mutex` (not tokio) since locks are never held across `.await`
-- `CancellationToken` for graceful daemon shutdown (SIGINT + SIGTERM)
-- `tracing` with `Instrument` spans for async job execution
-
-## Current Limitations / TODO
-
-- No human-readable schedule syntax ("every day at 2am") — planned via `english-to-cron` crate
-- No notifications (webhook/Slack/Telegram) — planned
-- No crontab import/export — planned
-- No CLI integration tests — planned with `assert_cmd`
-- No web dashboard — planned as optional feature
+- `anyhow` throughout, with `.context()` for user-facing messages.
+- No `.unwrap()` / `.expect()` in production code (clippy enforced).

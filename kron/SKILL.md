@@ -76,14 +76,6 @@ kron run backup
 
 Executes the job immediately (outside the schedule), captures output, and records the run.
 
-### Dry-run a job
-
-```bash
-kron test backup
-```
-
-Executes the job but does not record the run. Useful for testing commands.
-
 ### Check job status
 
 ```bash
@@ -161,13 +153,7 @@ kron daemon start --foreground # explicit foreground mode
 kron daemon stop               # stop the running daemon
 kron daemon install            # install as systemd/launchd service
 kron daemon uninstall          # remove system service
-kron daemon status             # check service status
-```
-
-### Self-update
-
-```bash
-kron update
+kron daemon status             # is the daemon running?
 ```
 
 ## Job Configuration (TOML)
@@ -276,7 +262,6 @@ crontab -r                   # remove old crontab (after verifying)
 kron status              # See which jobs are failing
 kron history myjob       # See recent run history
 kron logs myjob          # See the actual error output
-kron test myjob          # Dry-run to test without recording
 kron run myjob           # Re-run and record the result
 ```
 

@@ -43,7 +43,6 @@ STDERR: pg_dump: error: connection to server failed: timeout
 - **Instant config reload** — `kron add` and `kron remove` signal the daemon via SIGHUP for instant pickup. Manual TOML edits caught within 60s.
 - **Automatic run pruning** — configurable retention (default: 100 runs/job, 30 days). Database stays lean forever.
 - **Agent-friendly** — deterministic CLI output, file-based config, every command accepts ID or name. Built to be scripted.
-- **Dry-run with `kron test`** — execute a job without recording, see exactly what would happen.
 - **Import from crontab** — `kron import` reads your existing crontab and converts entries interactively.
 
 ---
@@ -77,9 +76,6 @@ kron list
 # Don't wait until 2am — run it now (by ID or name)
 kron run db-backup
 
-# Test a job without recording (dry-run)
-kron test db-backup
-
 # What happened?
 kron status           # quick overview of all jobs
 kron history db-backup   # full run history
@@ -112,7 +108,6 @@ kron daemon
 | `kron history <job>` | Run history with exit codes and durations |
 | `kron logs <job>` | Captured stdout + stderr from a run |
 | `kron run <job>` | Force-run a job right now |
-| `kron test <job>` | Dry-run a job (runs but doesn't record) |
 | `kron remove <job>` | Remove a job |
 | `kron daemon start` | Start the scheduler (background; `--foreground` for fg) |
 | `kron daemon stop` | Stop the running daemon |
@@ -222,13 +217,18 @@ For comparison, just *parsing* a crontab in Python takes longer than kron takes 
 
 ## Architecture
 
-Three Rust crates, one binary:
+One Rust crate, one binary:
 
 ```
-kron-cli   →  kron-core   →  kron-store
-(clap CLI)    (scheduler,     (SQLite,
-               runner,         run history)
-               TOML config)
+src/
+  main.rs        CLI (clap)
+  commands/      add/edit/run/remove, list/status/history/logs, import, alert, daemon
+  config.rs      TOML job files, alert providers, retention settings
+  scheduler.rs   daemon loop (next-fire, SIGHUP reload, dead-man checks)
+  runner.rs      job execution + run recording
+  store.rs       SQLite run history
+  notify.rs      Telegram / Slack / webhook delivery
+  crontab.rs     crontab parser for `kron import`
 ```
 
 ~4,000 lines of Rust. Async runtime via tokio. Embedded SQLite via rusqlite. No external services required.
@@ -247,12 +247,11 @@ cargo clippy --all-targets
 - [x] Crontab import (`kron import`)
 - [ ] Crontab export
 - [ ] Web dashboard
-- [x] `kron test` (dry-run)
 - [x] Automatic history cleanup / retention policy
 - [x] Next-fire scheduling (zero idle wakeups)
 - [x] SIGHUP instant config reload
 - [x] `kron daemon stop`
-- [ ] Dead-man switch alerts (`on_silence` — alert if a job hasn't run in expected time)
+- [x] Dead-man switch alerts (`on_silence` — alert if a job hasn't run in expected time)
 
 ---
 
@@ -361,7 +360,6 @@ kron daemon stop
 - **Working directory** can be set per-job via the `working_dir` field.
 - **Alerts** can be configured via `kron alert add-telegram/add-slack/add-webhook`. Per-job alerting is controlled by `[job.alert]` in the TOML file. Providers are stored in `~/.config/kron/alerts.toml`.
 - **Environment variables** can be captured at add time with `--capture-env`, or set manually in the `[job.env]` TOML section. Job env vars override the daemon's environment.
-- **Dry-run** with `kron test <job>` executes the job immediately but does not record the run in history.
 
 ### Example: Full Automation Flow
 
