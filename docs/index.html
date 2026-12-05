@@ -965,8 +965,8 @@
         </div>
         <div class="feature-card reveal">
           <span class="feature-icon">&#x1F9EA;</span>
-          <h3>Dry run &amp; test</h3>
-          <p><code>kron test &lt;job&gt;</code> runs your job immediately without recording. Validate before deploying.</p>
+          <h3>Run on demand</h3>
+          <p><code>kron run &lt;job&gt;</code> runs your job immediately and records it like any scheduled run. Validate before you wait for 2am.</p>
         </div>
         <div class="feature-card reveal">
           <span class="feature-icon">&#x1F4E6;</span>
@@ -1033,7 +1033,7 @@
             <div class="term-line"><span class="term-prompt">kron add</span> <span class="term-cmd">"every day at 1am" ./db-backup.sh</span></div>
             <div class="term-line term-output term-success">&#10003; Job 'db-backup-sh' created</div>
             <div class="term-blank"></div>
-            <div class="term-line"><span class="term-prompt">kron test</span> <span class="term-cmd">db-backup-sh</span></div>
+            <div class="term-line"><span class="term-prompt">kron run</span> <span class="term-cmd">db-backup-sh</span></div>
             <div class="term-line term-output term-success">&#10003; exit 0 (2.1s)</div>
             <div class="term-blank"></div>
             <div class="term-line"><span class="term-prompt">kron alert</span> <span class="term-cmd">add-telegram db-backup-sh</span></div>

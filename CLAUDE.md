@@ -31,7 +31,6 @@ kron list
 kron status
 kron history <job>
 kron logs <job>
-kron test <job>          # dry-run
 kron run <job>           # force run
 kron remove <job>
 kron import              # from system crontab (interactive selection)
@@ -40,16 +39,21 @@ kron export              # to crontab format (planned)
 kron alert add-telegram  # configure alerts
 kron daemon start        # run scheduler
 kron daemon install      # install as system service
-kron update              # self-update
 ```
 
 ## Project Structure
 
 ```
-crates/
-  kron-cli/              # CLI entry point (clap) + command handlers
-  kron-core/             # Core logic: config, scheduler, runner, crontab parser, notifications
-  kron-store/            # SQLite storage layer
+src/
+  main.rs                # CLI entry point (clap)
+  commands/              # Command handlers: jobs, view, import, alert, daemon
+  config.rs              # TOML job files, alert providers, settings, paths
+  scheduler.rs           # Daemon loop
+  runner.rs              # Job execution + run recording
+  store.rs               # SQLite run history
+  notify.rs              # Telegram / Slack / webhook alerts
+  crontab.rs             # Crontab parser
+tests/cli.rs             # Black-box tests driving the real binary in a temp $HOME
 ```
 
 ## Coding Guidelines
