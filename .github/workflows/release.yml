@@ -7,9 +7,12 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.25"
+
 jobs:
   check-version:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       version: ${{ steps.check.outputs.version }}
@@ -21,7 +24,11 @@ jobs:
       - name: Check if version tag exists
         id: check
         run: |
-          VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
+          VERSION=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -1)
+          if [ -z "$VERSION" ]; then
+            echo "Could not read version from package.blood" >&2
+            exit 1
+          fi
           echo "version=$VERSION"
           if git tag -l "v$VERSION" | grep -q .; then
             echo "Tag v$VERSION already exists, skipping release"
@@ -36,46 +43,44 @@ jobs:
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+          # Blood 0.0.25 ships prebuilt toolchains for Linux x86_64, Linux arm64 and macOS arm64 only.
+          - os: ubuntu-24.04
             name: kron-x86_64-linux
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             name: kron-aarch64-linux
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            name: kron-x86_64-macos
-          - target: aarch64-apple-darwin
-            os: macos-latest
+          - os: macos-15
             name: kron-aarch64-macos
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> "$GITHUB_ENV"
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p kron
+        run: |
+          blood --version
+          blood pkg fetch
+          BLOOD_CPU=generic blood build --release
+          test -x ./kron
+          ./kron --version
 
       - name: Package
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.name }}.tar.gz kron
-          cd ../../..
-          shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          tar czf ${{ matrix.name }}.tar.gz kron
+          if command -v sha256sum > /dev/null 2>&1; then
+            sha256sum ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          else
+            shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          fi
+          cat ${{ matrix.name }}.tar.gz.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -87,9 +92,23 @@ jobs:
 
   release:
     needs: [check-version, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Check artifacts
+        run: |
+          ls -la artifacts
+          for name in kron-x86_64-linux kron-aarch64-linux kron-aarch64-macos; do
+            test -f "artifacts/$name.tar.gz"
+            test -f "artifacts/$name.tar.gz.sha256"
+          done
 
       - name: Create tag
         run: |
@@ -97,12 +116,6 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "v${{ needs.check-version.outputs.version }}" -m "Release v${{ needs.check-version.outputs.version }}"
           git push origin "v${{ needs.check-version.outputs.version }}"
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
 
       - name: Create GitHub Release
         env:
