@@ -53,7 +53,11 @@ main() {
 detect_platform() {
     case "$(uname -s)" in
         Linux*)  echo "linux" ;;
-        Darwin*) echo "macos" ;;
+        Darwin*)
+            if [ "$(uname -m)" = "x86_64" ]; then
+                err "Intel Macs are not supported by kron 1.0.0+ (Apple Silicon only)"
+            fi
+            echo "macos" ;;
         *)       err "unsupported platform: $(uname -s)" ;;
     esac
 }

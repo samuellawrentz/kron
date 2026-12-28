@@ -2,17 +2,18 @@
 
 ## Project Overview
 
-kron is a modern cron replacement in Rust — CLI-first, single binary. It solves cron's observability black hole by capturing every run's output, exit code, and duration to a local SQLite database.
+kron is a modern cron replacement written in Blood 0.0.25 — CLI-first, single binary. It solves cron's observability black hole by capturing every run's output, exit code, and duration to a local SQLite database.
 
 ## Architecture
 
-One crate (`kron`), one binary. See `CLAUDE.md` for the module map.
+One Blood package (`package.blood`), one binary. See `CLAUDE.md` for the module map.
 
 - `commands/` — thin CLI handlers; all user-visible output lives here.
-- `config.rs` — job files (`<id>.toml` + `<id>.sh`), alert providers, retention, paths.
-- `runner.rs` — `execute` (login shell, timeout kills the process group) and `run_and_record`, shared by `kron run` and the daemon.
-- `scheduler.rs` — daemon loop: sleeps until the next due minute, fires on the first wake in each new minute, reloads/prunes/checks `on_silence` every 60s, handles SIGHUP/SIGTERM.
-- `store.rs` — run history only; migrations tracked with `PRAGMA user_version` (never edit existing entries).
+- `config.blood` — job files (`<id>.toml` + `<id>.sh`), alert providers, retention, paths.
+- `runner.blood` — job execution (login shell, timeout kills the process group) and run recording, shared by `kron run` and the daemon.
+- `scheduler.blood` — daemon loop: sleeps until the next due minute, fires on the first wake in each new minute, reloads/prunes/checks `on_silence` every 60s, handles SIGHUP/SIGTERM.
+- `store.blood` — run history only; migrations tracked with `PRAGMA user_version` (never edit existing entries).
+- `notify.blood` — alerts sent through the `curl` program (system TLS). `curl` must be on `PATH` for alerts.
 
 ## Key Design Decisions
 
@@ -22,25 +23,18 @@ One crate (`kron`), one binary. See `CLAUDE.md` for the module map.
 - **Job lookup order:** exact id → exact name → unique id prefix.
 - **Secrets on disk are owner-only** (0600 files, 0700 dirs): job TOML/scripts, alerts, database.
 - **Unix only.** Signals, process groups and flock are used directly.
-- **No unsafe code** — `unsafe_code = "forbid"`.
 
 ## Development Commands
 
 ```bash
-cargo build
-cargo test                  # unit tests + tests/cli.rs (~60s: one test waits for real cron minutes)
-cargo test -- --skip daemon_runs   # fast loop (~2s)
-cargo clippy --all-targets  # pedantic, zero warnings
-cargo fmt --check
+blood check
+blood lint
+blood test                                # unit tests
+BLOOD_CPU=generic blood build --release   # writes ./kron
 ```
 
 ## Testing
 
-- `tests/cli.rs` is the safety net: it drives the real binary with `$HOME` pointed at a temp dir, covering every command, alerts (local webhook sink), crontab import (fake `crontab` on `PATH`) and the daemon end to end. Prefer adding behaviour tests there.
-- Unit tests cover pure logic only: parsers, schedule resolution, quoting, store queries, sleep computation.
+- Unit tests live next to the code in `*_tests.blood` and `commands/*_tests.blood`.
+- The black-box CLI suite (`tests/cli.rs`) from the Rust era was removed with the Rust sources in v1.0.0; it last passed 28/28 against the Blood release binary.
 - Tests must never touch the real `~/.config` or `~/.local/share`.
-
-## Error Handling
-
-- `anyhow` throughout, with `.context()` for user-facing messages.
-- No `.unwrap()` / `.expect()` in production code (clippy enforced).

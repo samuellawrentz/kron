@@ -1,7 +1,7 @@
-/// `kron`: cron, but it actually tells you what happened. Blood port of the Rust sources in `../src`.
+/// `kron`: cron, but it actually tells you what happened.
 Package {
     name: "kron"
-    version: "0.6.2"
+    version: "1.0.0"
     entry: "kron.main"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

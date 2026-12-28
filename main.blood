@@ -17,7 +17,7 @@ pub fn main() -> u8
         std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
         std.sys.Stdio, std.sys.Threads,
     } {
-    cli.run_as<kron.cli.Args>("kron", "kron 0.6.2") { args =>
+    cli.run_as<kron.cli.Args>("kron", "kron 1.0.0") { args =>
         // `std.cli` has no "one or more" positional.
         if args.command is .Add(add) && add.command.is_empty() {
             return cli.report(cli.refuse("error: a command to run is required\n\nUsage: kron add [OPTIONS] <SCHEDULE> <COMMAND>..."))

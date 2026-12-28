@@ -5,7 +5,7 @@ description: Use kron, a modern cron replacement CLI for scheduling jobs with bu
 
 # kron — Modern Cron Replacement
 
-kron is a CLI-first, single-binary cron replacement written in Rust. It solves cron's observability black hole: every run is automatically captured with stdout, stderr, exit code, and duration. No silent failures.
+kron is a CLI-first, single-binary cron replacement written in Blood. It solves cron's observability black hole: every run is automatically captured with stdout, stderr, exit code, and duration. No silent failures.
 
 ## When to Use This Skill
 
@@ -18,10 +18,10 @@ kron is a CLI-first, single-binary cron replacement written in Rust. It solves c
 ## Installation
 
 ```bash
-cargo install kron
+curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh
 ```
 
-Single binary, zero runtime dependencies.
+Single binary for Linux (x86_64, arm64) and macOS (Apple Silicon). Alerts (Telegram, Slack, webhook) need `curl` on `PATH`.
 
 ## Core Commands
 

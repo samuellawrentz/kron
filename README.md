@@ -6,6 +6,8 @@
 
 <p align="center"><strong>Cron, but it tells you what happened.</strong></p>
 
+<p align="center">Written in <a href="https://github.com/anomalyco/blood">Blood</a> · v1.0.0</p>
+
 ---
 
 ## ⚡ TL;DR
@@ -13,7 +15,7 @@
 - **Cron runs your job. Then cron forgets.** You do not know if the job worked.
 - **kron records every run.** It keeps the output, the exit code and the duration.
 - **kron tells you about failures.** It sends alerts to Telegram, Slack or a webhook.
-- **kron is one file.** You do not need to install other software.
+- **kron is one binary.** Scheduling, history and logs need nothing else. Alerts need `curl`.
 
 ---
 
@@ -25,19 +27,23 @@
 curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh
 ```
 
-- The script puts kron in `~/.local/bin`.
+- The script puts kron in `~/.local/bin` and checks the download's SHA-256.
 - Make sure that `~/.local/bin` is in your `PATH`.
+- Prebuilt binaries: Linux x86_64, Linux arm64, macOS Apple Silicon.
 
-> **Other option:** Build from source. You must have [Rust](https://rustup.rs/).
+> **Other option:** Build from source. You must have [Blood](https://github.com/anomalyco/blood) 0.0.25.
 >
 > ```bash
-> cargo install --git https://github.com/samuellawrentz/kron.git kron
+> git clone https://github.com/samuellawrentz/kron.git && cd kron
+> BLOOD_CPU=generic blood build --release
+> install -m 755 kron ~/.local/bin/kron
 > ```
 
 ### Step 2 — Add a job
 
 ```bash
 kron add --name backup "0 2 * * *" ./backup.sh
+kron add --name cleanup @daily ./cleanup.sh
 ```
 
 - Write the schedule in cron syntax, or use `@hourly`, `@daily`, `@weekly`, `@monthly` or `@yearly`.
@@ -94,9 +100,13 @@ connection refused
 
 ### Step 6 — Get alerts
 
+> Alerts are sent with `curl`. Make sure `curl` is installed (`curl --version`).
+
 1. Add a provider:
    ```bash
    kron alert add-telegram --token "<BOT_TOKEN>" --chat-id "<CHAT_ID>"
+   # or: kron alert add-slack --webhook-url "<SLACK_WEBHOOK_URL>"
+   # or: kron alert add-webhook --url "<URL>"
    ```
 2. Send a test message:
    ```bash
@@ -193,7 +203,7 @@ on_silence = "25h"       # alert if the job does not run for 25 hours
 
 ## 🤖 For AI agents
 
-- **Read [`kron/SKILL.md`](kron/SKILL.md).** It has all the commands, the output formats and the workflows.
+- **Read [`skills/kron/SKILL.md`](skills/kron/SKILL.md).** It has all the commands, the output formats and the workflows.
 - Each command accepts a job ID, a job name or a unique ID prefix.
 - The job files are plain TOML. You can create and edit them.
 
@@ -201,34 +211,31 @@ on_silence = "25h"       # alert if the job does not run for 25 hours
 
 ## 🛠️ Development
 
-```bash
-cargo build
-cargo test                           # about 60 seconds
-cargo test -- --skip daemon_runs     # about 2 seconds
-cargo clippy --all-targets
-```
+kron is written in [Blood](https://github.com/anomalyco/blood) 0.0.25.
 
-- `tests/cli.rs` runs the real binary in a temporary home folder.
-- Add a test there for each change in behavior.
+```bash
+blood check                          # typecheck
+blood lint                           # lints
+blood test                           # unit tests
+BLOOD_CPU=generic blood build --release   # builds ./kron (runs on older CPUs too)
+```
 
 <details>
-<summary><b>Code map and performance</b></summary>
+<summary><b>Code map</b></summary>
 
 ```
-src/
-  main.rs        CLI (clap)
-  commands/      Command handlers
-  config.rs      Job files, alert providers, settings
-  scheduler.rs   Scheduler loop
-  runner.rs      Runs a job and records the result
-  store.rs       Run history (SQLite)
-  notify.rs      Telegram, Slack and webhook alerts
-  crontab.rs     Crontab parser for `kron import`
+main.blood        CLI entry point and command dispatch
+cli.blood         Commands and flags
+commands/         Command handlers: jobs, view, import, alert, daemon
+config.blood      Job files, alert providers, settings, paths
+scheduler.blood   Daemon loop
+runner.blood      Runs a job and records the result
+store.blood       Run history (SQLite)
+notify.blood      Telegram, Slack and webhook alerts (via curl)
+cron.blood        Cron expression parsing
+crontab.blood     Crontab parser for `kron import`
+*_tests.blood     Unit tests
 ```
-
-- **Binary size:** about 7 MB.
-- **Command time:** about 3 ms (`kron status`).
-- **Idle scheduler:** It sleeps until the next job. It does not check every second.
 
 </details>
 
