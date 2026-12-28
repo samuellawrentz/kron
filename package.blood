@@ -1,0 +1,14 @@
+/// `kron`: cron, but it actually tells you what happened.
+Package {
+    name: "kron"
+    version: "1.0.0"
+    entry: "kron.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    // `sd_notify` needs an AF_UNIX datagram, which `std.sys` doesn't have yet.
+    ffi: Ffi { symbols: ["socket", "sendto"] }
+}

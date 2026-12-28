@@ -1,0 +1,131 @@
+/// Alert delivery to Telegram, Slack and generic webhooks, through the `curl` program.
+///
+/// Alerts carry bot tokens and job output, so they need TLS that is fit for production. Blood's own
+/// (`pkg/tls`) says it is not, and `curl` also brings the system's certificates and proxy settings.
+namespace kron.notify
+
+priv const RETRIES: u64 = 2
+pub const NO_CURL: str = "curl is not installed; kron needs it to send alerts"
+
+/// One delivery. It owns everything it needs, so a worker thread can take it.
+pub struct Alert {
+    pub provider: kron.config.AlertProvider
+    pub subject: str
+    pub body: str
+}
+
+@derive(std.Json)
+priv struct TelegramBody { chat_id: str, text: str }
+@derive(std.Json)
+priv struct SlackBody { text: str }
+@derive(std.Json)
+priv struct WebhookBody { subject: str, body: str, timestamp: str }
+
+/// Slack treats `&`, `<`, `>` specially; job output is untrusted.
+priv fn escape_slack(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// The URL to post to, and the JSON to post.
+priv fn message(alert: Alert, now: std.time.Timestamp) -> (str, str) {
+    match alert.provider {
+        // Plain text: job output routinely contains unbalanced Markdown.
+        .Telegram { token, chat_id } => (
+            "https://api.telegram.org/bot$token/sendMessage",
+            std.json.encode(TelegramBody { chat_id: chat_id.clone(), text: "${alert.subject}\n${alert.body}" }),
+        )
+        .Slack(webhook_url) => (
+            webhook_url.clone(),
+            std.json.encode(SlackBody { text: "*${escape_slack(alert.subject)}*\n${escape_slack(alert.body)}" }),
+        )
+        .Webhook(url) => (url.clone(), std.json.encode(WebhookBody {
+            subject: alert.subject.clone(), body: alert.body.clone(), timestamp: std.time.format_rfc3339(now)
+        }))
+    }
+}
+
+/// Whether alerts can be sent from here.
+pub fn has_curl() -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.which("curl", .BinaryOnly) is .Some(_) }
+
+/// Send one alert, retrying twice, after 1s and then 2s.
+pub fn send(alert: Alert) needs { std.Log, std.sys.Clock, std.sys.Process } fails { kron.Error } {
+    let backoff = schedule.exponential(1_000_000_000).with_recurs(RETRIES) ?? schedule.recurs(RETRIES)
+    let result: Result<(), kron.Error> = schedule.retry_if(backoff, 0, { attempt =>
+        let sent = try send_once(alert)
+        if sent is .Err(e) && attempt < RETRIES && e.message != NO_CURL {
+            std.Log.warn("alert failed, retrying: ${e.message}", [.Str("provider", alert.provider.kind())])
+        }
+        sent
+    }, { e => e.message != NO_CURL })
+    result?
+}
+
+/// Errors never include the URL: for Telegram it contains the bot token.
+priv fn send_once(alert: Alert) needs { std.sys.Clock, std.sys.Process } fails { kron.Error } {
+    let (url, json) = message(alert, std.sys.Clock.wall())
+    let (status, body) = post(url, json)?
+    if !status.starts_with("2") { fail kron.Error.msg("${alert.provider.kind()} returned $status: $body") }
+}
+
+/// `text` as a quoted `curl` config value.
+priv fn curl_quote(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The `curl` config that posts `json` to `url`. A request that starts on HTTPS stays on HTTPS: a
+/// redirect to plain HTTP would send the alert in the clear. Certificates are always checked.
+priv fn curl_config(url: str, json: str) -> str fails { kron.Error } {
+    let low = std.text.ascii_lower_str(url)
+    let is_https = low.starts_with("https://")
+    if !(is_https || low.starts_with("http://")) || url.contains("\n") || url.contains("\r") {
+        fail kron.Error.msg("the URL must start with https:// or http://")
+    }
+    """
+    silent
+    globoff
+    location
+    max-redirs = 10
+    max-time = 15
+    proto = "=http,https"
+    proto-redir = "${if is_https { "=https" } else { "=http,https" }}"
+    write-out = "\\n%{http_code}"
+    header = "Content-Type: application/json"
+    url = ${curl_quote(url)}
+    data-raw = ${curl_quote(json)}
+
+    """
+}
+
+/// Posts `json` and answers the status and body. The URL and body travel over stdin, never on the
+/// command line, where other users could read the token.
+priv fn post(url: str, json: str) -> (str, str) needs { std.sys.Process } fails { kron.Error } {
+    let config = curl_config(url, json)?
+    let command = std.sys.command("curl")
+    // `-q` first: a user's ~/.curlrc must not change how alerts are sent.
+    command.args = ["-q", "--config", "-"]
+    let output: std.sys.Output = try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        // If `curl` stops reading early, its exit code says why.
+        child.write_all(config) ?? ()
+        child.close_stdin()
+        child.close()?
+    } catch {
+        e => fail if e.kind is .NotFound { kron.Error.msg(NO_CURL) } else { kron.Error.from_io(e).context("failed to run curl") }
+    }
+    if !(output.status is .Code(0)) { fail kron.Error.msg("error sending request: ${explain_exit(output.status)}") }
+    let reply = output.stdout.rsplit_once("\n") catch { _ => fail kron.Error.msg("curl gave no status") }
+    (reply.after.clone(), reply.before.clone())
+}
+
+/// `curl`'s own messages can quote the URL, so only its exit code is used.
+priv fn explain_exit(exit: std.sys.Exit) -> str {
+    let .Code(code) = exit else { return "curl was killed" }
+    match code {
+        1 => "the server redirected to a protocol that is not allowed"
+        5 | 6 => "host not found"
+        7 => "connection failed"
+        28 => "timed out"
+        35 => "TLS handshake failed"
+        47 => "too many redirects"
+        60 => "the server's certificate is not trusted"
+        _ => "curl exit code $code"
+    }
+}

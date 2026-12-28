@@ -1,0 +1,368 @@
+/// Job definitions (one TOML + one `.sh` per job), alert providers, settings, and paths.
+namespace kron.config
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str
+    pub name: Option<str> = .None
+    pub command: str
+    pub schedule: str
+    pub working_dir: Option<str> = .None
+    pub enabled: bool = true
+    pub timeout: Option<str> = .None
+    pub env: Option<Map<str, str>> = .None
+    pub alert: Option<JobAlert> = .None
+    pub once: bool = false
+}
+
+@derive(std.Json)
+pub struct JobAlert {
+    pub on_failure: bool = true
+    pub on_success: bool = false
+    /// Dead-man switch: alert if the job hasn't run within this duration (e.g. "1h").
+    pub on_silence: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct JobFile { job: Job }
+
+/// Human-facing identifier: the name if set, otherwise the id.
+pub fn Job.label(job: Job) -> str {
+    if job.name is .Some(name) { name.clone() } else { job.id.clone() }
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+pub enum AlertProvider {
+    Telegram { token: str, chat_id: str }
+    Slack { webhook_url: str }
+    Webhook { url: str }
+}
+
+pub fn AlertProvider.kind(p: AlertProvider) -> str {
+    match p {
+        .Telegram { .. } => "Telegram"
+        .Slack(_) => "Slack"
+        .Webhook(_) => "Webhook"
+    }
+}
+
+@derive(std.Json)
+priv struct AlertFile { provider: Vec<AlertProvider> = [] }
+
+/// Run-history retention, from `config.toml`'s `[retention]` table. 0 disables a rule.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Retention {
+    pub max_runs_per_job: u64 = 100
+    pub max_age_days: u32 = 30
+}
+
+@derive(std.Json, Copy)
+priv struct Settings { retention: Retention = Retention {} }
+
+// ---------------------------------------------------------------------------
+// TOML
+// ---------------------------------------------------------------------------
+
+/// Reads TOML into a type that derives `std.Json`: the parsed document, passed on as JSON.
+priv fn decode<T: std.Json>(text: str) -> T fails { kron.Error } {
+    let document = toml.parse_with(text, .V1_0) catch {
+        e => fail kron.Error.msg("invalid TOML at line ${e.line}, column ${e.col}: ${e.msg}")
+    }
+    std.json.decode<T>(toml.encode_json(document, false)) catch {
+        e => {
+            let field = e.field ?? "document"
+            fail kron.Error.msg(if e.found is .Missing { "missing field '$field'" } else { "field '$field' has the wrong type, expected ${e.expected}" })
+        }
+    }
+}
+
+priv fn push_pair(mut out: str, key: str, value: str) {
+    let name = if toml.is_valid_bare_key(key) { key.clone() } else { toml.format_toml_string(key) }
+    out.push("$name = ${toml.format_toml_string(value)}\n")
+}
+
+priv fn push_optional(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(v) { push_pair(mut out, key, v) }
+}
+
+pub fn render_job(job: Job) -> str {
+    let out = "[job]\n"
+    push_pair(mut out, "id", job.id)
+    push_optional(mut out, "name", job.name)
+    push_pair(mut out, "command", job.command)
+    push_pair(mut out, "schedule", job.schedule)
+    push_optional(mut out, "working_dir", job.working_dir)
+    push_optional(mut out, "timeout", job.timeout)
+    out.push("enabled = ${job.enabled}\nonce = ${job.once}\n")
+    if job.env is .Some(env) {
+        out.push("\n[job.env]\n")
+        env.for_each { name, value => push_pair(mut out, name, value) }
+    }
+    if job.alert is .Some(alert) {
+        out.push("\n[job.alert]\non_failure = ${alert.on_failure}\non_success = ${alert.on_success}\n")
+        push_optional(mut out, "on_silence", alert.on_silence)
+    }
+    out
+}
+
+pub fn parse_job(text: str) -> Job fails { kron.Error } {
+    let job = decode<JobFile>(text)?.job.clone()
+    if job.name is .Some(name) { validate_job_name(name)? }
+    check_duration(job.timeout)?
+    if job.alert is .Some(alert) { check_duration(alert.on_silence)? }
+    job
+}
+
+pub fn render_alerts(providers: [AlertProvider]) -> str {
+    let out = ""
+    for i in 0..providers.len() {
+        out.push("[[provider]]\n")
+        match providers[i] {
+            .Telegram { token, chat_id } => {
+                push_pair(mut out, "type", "telegram")
+                push_pair(mut out, "token", token)
+                push_pair(mut out, "chat_id", chat_id)
+            }
+            .Slack(webhook_url) => {
+                push_pair(mut out, "type", "slack")
+                push_pair(mut out, "webhook_url", webhook_url)
+            }
+            .Webhook(url) => {
+                push_pair(mut out, "type", "webhook")
+                push_pair(mut out, "url", url)
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_alerts(text: str) -> Vec<AlertProvider> fails { kron.Error } { decode<AlertFile>(text)?.provider.clone() }
+
+pub fn parse_retention(text: str) -> Retention fails { kron.Error } { decode<Settings>(text)?.retention }
+
+// ---------------------------------------------------------------------------
+// Durations: bare seconds or a number with an s/m/h suffix.
+// ---------------------------------------------------------------------------
+
+/// Seconds in "30", "30s", "5m" or "1h"; `None` when malformed.
+pub fn parse_seconds(text: str) -> Option<u64> {
+    let (digits, scale): (str, u64) = if text.ends_with("h") {
+        (text[..text.len() - 1].clone(), 3600)
+    } else if text.ends_with("m") {
+        (text[..text.len() - 1].clone(), 60)
+    } else if text.ends_with("s") {
+        (text[..text.len() - 1].clone(), 1)
+    } else {
+        (text.clone(), 1)
+    }
+    let n = std.num.parse_u64(digits) ?? return .None
+    (try n.checked_mul(scale)).ok()
+}
+
+/// Like [[parse_seconds]], but zero is "no duration".
+pub fn parse_duration(text: str) -> Option<u64> {
+    if parse_seconds(text) is .Some(n) && n > 0 { .Some(n) } else { .None }
+}
+
+priv fn check_duration(value: Option<str>) fails { kron.Error } {
+    if value is .Some(text) && parse_seconds(text) is .None {
+        fail kron.Error.msg("invalid duration \"$text\": use seconds (\"30\") or a number with s, m or h (\"30s\", \"5m\", \"1h\")")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and private file I/O
+// ---------------------------------------------------------------------------
+
+/// Where kron keeps its files.
+pub struct Paths {
+    pub config_dir: str
+    pub data_dir: str
+}
+
+/// `$XDG_CONFIG_HOME/kron` and `$XDG_DATA_HOME/kron`, by default `~/.config/kron` and
+/// `~/.local/share/kron`; on macOS, `~/Library/Application Support/kron` for both. `HOME` is only
+/// needed for a default.
+pub fn Paths.from_env() -> Paths needs { std.sys.Env } fails { kron.Error } {
+    if std.os.target() is .MacOs {
+        let dir = std.path.join(home_dir()?, "Library/Application Support/kron")
+        return Paths { config_dir: dir.clone(), data_dir: dir }
+    }
+    let config = match std.sys.config_dir() {
+        .Some(dir) => dir
+        .None => home_dir()?
+    }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data.starts_with("/") { data = std.path.join(home_dir()?, ".local/share") }
+    Paths { config_dir: std.path.join(config, "kron"), data_dir: std.path.join(data, "kron") }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { kron.Error } {
+    std.sys.home_dir() ?? fail kron.Error.msg("HOME is not set")
+}
+
+pub fn Paths.jobs_dir(p: Paths) -> str { std.path.join(p.config_dir, "jobs") }
+pub fn Paths.db(p: Paths) -> str { std.path.join(p.data_dir, "kron.db") }
+pub fn Paths.pid(p: Paths) -> str { std.path.join(p.data_dir, "daemon.pid") }
+pub fn Paths.log(p: Paths) -> str { std.path.join(p.data_dir, "daemon.log") }
+priv fn Paths.alerts(p: Paths) -> str { std.path.join(p.config_dir, "alerts.toml") }
+
+/// The `.sh` file a job actually executes.
+pub fn Paths.script(p: Paths, id: str) -> str { std.path.join(p.jobs_dir(), "$id.sh") }
+priv fn Paths.toml(p: Paths, id: str) -> str { std.path.join(p.jobs_dir(), "$id.toml") }
+
+/// Create `dir` (and parents) and restrict it to the owner.
+pub fn private_dir(dir: str) needs { std.sys.Fs } fails { kron.Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o700)?
+    } catch { e => fail kron.Error.from_io(e).context("failed to create $dir") }
+}
+
+/// Opens `path` as `how`, readable only by the owner, in a directory that is too. Job commands, env
+/// snapshots, alert tokens and run output all routinely contain secrets.
+pub fn open_private(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { kron.Error } {
+    private_dir(std.path.parent(path) ?? ".")?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o600)?
+        fd
+    } catch { e => fail kron.Error.from_io(e).context("failed to open $path") }
+}
+
+priv fn write_private(path: str, contents: str) needs { std.sys.Fs } fails { kron.Error } {
+    let fd = open_private(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, contents) catch { e => fail kron.Error.from_io(e).context("failed to write $path") }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { kron.Error } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail kron.Error.msg(kind.message())
+        std.Malformed { .. } => fail kron.Error.msg("not valid UTF-8")
+    }
+}
+
+/// The text of a settings file, or `""` (every default) when there is none.
+priv fn read_settings(path: str) -> str needs { std.sys.Fs } fails { kron.Error } {
+    if !(std.sys.Fs.exists(path) ?? true) { return "" }
+    read_file(path) catch { e => fail e.context("failed to read $path") }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+/// Job names are used on the command line: alphanumeric, `-` and `_`, max 64 chars.
+pub fn validate_job_name(name: str) fails { kron.Error } {
+    let reason = if name.is_empty() {
+        "job name cannot be empty"
+    } else if name.len() > 64 {
+        "job name too long (max 64 characters)"
+    } else if !std.bytes.of_str(name).all({ c => is_name_byte(c) }) {
+        "job name must contain only alphanumeric characters, hyphens, and underscores"
+    } else {
+        return
+    }
+    fail kron.Error.msg("invalid job name '$name': $reason")
+}
+
+pub fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+/// A random UUID, for run ids; its first 8 characters make a job id.
+pub fn random_id() -> str needs { std.sys.Random } fails { kron.Error } {
+    let id = std.Uuid.v4() catch { e => fail kron.Error.msg(e.message()).context("failed to generate an id") }
+    id.text()
+}
+
+pub fn short_id() -> str needs { std.sys.Random } fails { kron.Error } { random_id()?[..8].clone() }
+
+/// The command in a job's `.sh` file, without the shebang line; `""` if there is none.
+priv fn read_script(paths: Paths, id: str) -> str needs { std.sys.Fs } {
+    let content = std.sys.Fs.read_text(paths.script(id)) ?? ""
+    if !content.starts_with("#!") { return content.trim() }
+    let end = content.find("\n") ?? content.len()
+    content[end..].trim()
+}
+
+/// Load a job TOML. The `.sh` script, which is what actually runs, wins over the TOML `command`
+/// field so hand edits to the script are reflected everywhere.
+pub fn load_job(paths: Paths, path: str) -> Job needs { std.sys.Fs } fails { kron.Error } {
+    let job = parse_job(read_file(path)?)?
+    let script = read_script(paths, job.id)
+    if !script.is_empty() { job.command = script }
+    job
+}
+
+/// Write `<id>.toml` and `<id>.sh`; returns the TOML path.
+pub fn save_job(paths: Paths, job: Job) -> str needs { std.sys.Fs } fails { kron.Error } {
+    let path = paths.toml(job.id)
+    write_private(path, render_job(job))?
+    write_private(paths.script(job.id), "#!/bin/bash\n${job.command}\n")?
+    path
+}
+
+/// Load every job, in file-name order, skipping (and logging) files that fail to load.
+pub fn load_all_jobs(paths: Paths) -> Vec<Job> needs { std.Log, std.sys.Fs } fails { kron.Error } {
+    let dir = paths.jobs_dir()
+    if !(std.sys.Fs.exists(dir) ?? true) { return [] }
+    let entries = std.sys.Fs.list(dir) catch { e => fail kron.Error.from_io(e).context("failed to read $dir") }
+    let jobs: Vec<Job> = []
+    for entry in entries {
+        if !entry.name.ends_with(".toml") { continue }
+        let path = std.path.join(dir, entry.name)
+        match move try load_job(paths, path) {
+            .Ok(job) => jobs.push(job)
+            .Err(e) => std.Log.warn("skipping job file: ${e.message}", [.Str("path", path)])
+        }
+    }
+    jobs
+}
+
+pub fn delete_job(paths: Paths, id: str) needs { std.sys.Fs } fails { kron.Error } {
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(paths.script(id))) ?? ()
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(paths.toml(id))) catch {
+        e => fail kron.Error.from_io(e).context("failed to remove job $id")
+    }
+}
+
+/// Resolve a job by exact id, then exact name, then unique id prefix.
+pub fn find_job(paths: Paths, query: str) -> Option<Job> needs { std.Log, std.sys.Fs } fails { kron.Error } {
+    let exact = paths.toml(query)
+    if std.sys.Fs.exists(exact) ?? false { return .Some(load_job(paths, exact)?) }
+    let jobs = load_all_jobs(paths)?
+    if jobs.find_index({ j => j.name == .Some(query.clone()) }) is .Some(i) { return .Some(jobs[i].clone()) }
+    jobs.retain { j => j.id.starts_with(query) }
+    if jobs.len() > 1 {
+        fail kron.Error.msg("ambiguous job query, matches: ${std.text.join([j.label() for j in jobs], ", ")}")
+    }
+    jobs.get_cloned(0)
+}
+
+/// Like [[find_job]], but a missing job is an error.
+pub fn require_job(paths: Paths, query: str) -> Job needs { std.Log, std.sys.Fs } fails { kron.Error } {
+    find_job(paths, query)? ?? fail kron.Error.msg("job '$query' not found")
+}
+
+// ---------------------------------------------------------------------------
+// Alert providers and settings
+// ---------------------------------------------------------------------------
+
+pub fn load_alerts(paths: Paths) -> Vec<AlertProvider> needs { std.sys.Fs } fails { kron.Error } {
+    let path = paths.alerts()
+    parse_alerts(read_settings(path)?) catch { e => fail e.context("failed to parse $path") }
+}
+
+pub fn save_alerts(paths: Paths, providers: [AlertProvider]) needs { std.sys.Fs } fails { kron.Error } {
+    write_private(paths.alerts(), render_alerts(providers))?
+}
+
+pub fn load_retention(paths: Paths) -> Retention needs { std.sys.Fs } fails { kron.Error } {
+    let path = std.path.join(paths.config_dir, "config.toml")
+    parse_retention(read_settings(path)?) catch { e => fail e.context("failed to parse $path") }
+}

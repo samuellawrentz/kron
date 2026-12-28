@@ -1,0 +1,373 @@
+/// The daemon loop: sleep until the next job is due, fire it, and do housekeeping.
+///
+/// The main thread owns all state: which jobs run, the history writes, reloads and alerts' triggers.
+/// Each running job and each alert delivery gets a thread that only does its one task; jobs report
+/// back over a channel and wake the loop.
+namespace kron.scheduler
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// Upper bound on any sleep, and the interval for config reload, pruning and dead-man checks (so
+/// hand-edited TOML is picked up within a minute).
+pub const TICK_NS: u64 = 60 * SECOND_NS
+/// How often systemd's watchdog hears from the daemon; the unit file allows 30 seconds.
+priv const WATCHDOG_NS: u64 = 15 * SECOND_NS
+priv const ALERT_STDERR_MAX: u64 = 500
+
+priv const SIGNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const REPORT_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+
+pub struct CachedJob {
+    pub job: kron.config.Job
+    pub cron: kron.cron.Cron
+}
+
+/// A run in progress. `pid` is `0` until its thread has started the process.
+priv struct Active {
+    priv job: kron.config.Job
+    priv run: kron.store.RunRecord
+    priv pid: u32
+}
+
+/// What a job's thread reports.
+priv enum Report {
+    Started { job_id: str, pid: u32 }
+    Finished { job_id: str, outcome: kron.runner.Outcome }
+}
+
+/// All a job's thread needs.
+priv linear struct JobTask {
+    priv job_id: str
+    priv launch: kron.runner.Launch
+    priv reports: std.sync.Sink<Report>
+    priv waker: std.sys.Waker
+}
+
+/// The loop's state, except for the linear handles `run` keeps beside it.
+priv struct State {
+    priv paths: kron.config.Paths
+    priv jobs: Vec<CachedJob>
+    priv active: Vec<Active> = []
+    /// Jobs whose dead-man alert fired and that have not succeeded since.
+    priv silenced: Set<str> = Set.new()
+}
+
+/// `t` in the machine's time zone; UTC if the zone can't answer.
+pub fn local(t: std.time.Timestamp) -> std.time.DateTime needs { std.sys.Clock } { std.time.local(t) ?? std.time.utc(t) }
+
+/// Nanoseconds from `now` until just after the next minute if an enabled job is due then (landing a
+/// second inside it), else a whole [[TICK_NS]].
+pub fn next_sleep(jobs: [CachedJob], now: std.time.Timestamp) -> u64 needs { std.sys.Clock } {
+    let until_next = TICK_NS - (now.ns - minute_of(now).ns).to_u64()
+    if until_next == TICK_NS { return TICK_NS }
+    let next = local(std.time.Timestamp { ns: now.ns + until_next.to_i64() })
+    for i in 0..jobs.len() {
+        if jobs[i].job.enabled && jobs[i].cron.matches(next) { return until_next + SECOND_NS }
+    }
+    TICK_NS
+}
+
+priv fn load_jobs(paths: kron.config.Paths) -> Vec<CachedJob> needs { std.sys.Fs, std.Log } {
+    let jobs: Vec<kron.config.Job> = kron.config.load_all_jobs(paths) catch {
+        e => {
+            std.Log.warn("failed to load job configs: ${e.message}")
+            []
+        }
+    }
+    let out: Vec<CachedJob> = []
+    for job in jobs {
+        match move try kron.cron.parse(job.schedule) {
+            .Ok(cron) => out.push(CachedJob { job: job.clone(), cron })
+            .Err(e) => std.Log.warn("skipping job: ${e.message}", [.Str("job", job.label())])
+        }
+    }
+    std.Log.info("loaded job configs", [.Uint("jobs", out.len())])
+    out
+}
+
+/// `sd_notify` protocol: a datagram to `$NOTIFY_SOCKET`. No-op outside systemd.
+priv fn sd_notify(socket: Option<str>, state: str) needs { std.sys.Fs, kron.native.Libc } {
+    if socket is .Some(path) { kron.native.sd_notify(path, state) ?? () }
+}
+
+priv fn run_job(move task: JobTask) needs { std.sys.Clock, std.sys.Process } {
+    let JobTask { job_id, launch, reports, waker } = move task
+    let outcome = kron.runner.execute(launch, { pid =>
+        let _ = reports.send(Report.Started { job_id: job_id.clone(), pid })
+        waker.wake()
+    })
+    let _ = reports.send(Report.Finished { job_id, outcome })
+    waker.wake()
+    reports.release()
+    waker.release()
+}
+
+priv fn deliver(move alert: kron.notify.Alert)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    // A log layer holds state, which can't cross threads, so this one makes its own.
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Warn }) } {
+        kron.notify.send(alert) catch {
+            e => std.Log.warn("failed to send alert: ${e.message}", [.Str("provider", alert.provider.kind())])
+        }
+    }
+}
+
+/// Writes one run to the history, as its start or its result. The database is opened per write, so
+/// other kron processes never wait for a daemon that sits idle.
+priv fn record(paths: kron.config.Paths, run: kron.store.RunRecord) needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    let store = kron.store.Store.open(paths.db())?
+    let result = if run.status is .Running { try store.insert_run(run) } else { try store.update_run(run) }
+    store.close()
+    result?
+}
+
+/// Joins the threads that have finished and keeps the rest.
+priv fn reap(mut threads: Vec<std.sys.Thread<()>>) {
+    let all = std.mem.replace(mut threads, Vec.new_linear<std.sys.Thread<()>>())
+    all.drain_with { move thread =>
+        if thread.is_finished() { thread.join() } else { threads.push_linear(move thread) }
+    }
+}
+
+priv fn join_all(move threads: Vec<std.sys.Thread<()>>) {
+    threads.drain_with { move thread => thread.join() }
+}
+
+priv fn State.is_active(s: State, id: str) -> bool { s.active.any { a => a.job.id == id } }
+
+/// Fire every enabled job whose schedule matches the minute starting at `minute` and that isn't
+/// still running from its previous trigger.
+priv fn State.fire_due(
+    mut s: State, minute: std.time.Timestamp, report_to: std.sync.Sink<Report>, waker: std.sys.Waker,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Threads, std.Log } {
+    let at = local(minute)
+    let due = [c.job.clone() for c in s.jobs if c.job.enabled && c.cron.matches(at)]
+    for job in due {
+        if s.is_active(job.id) {
+            std.Log.info("job already running, skipping", [.Str("job", job.label())])
+            continue
+        }
+        std.Log.info("triggering job", [.Str("job", job.label())])
+        let run = match move try kron.runner.start_record(job) {
+            .Ok(run) => run
+            .Err(e) => {
+                std.Log.warn("job execution failed: ${e.message}", [.Str("job", job.label())])
+                continue
+            }
+        }
+        kron.runner.log_store_failure("failed to record run start", try record(s.paths, run))
+        s.active.push(Active { job: job.clone(), run, pid: 0 })
+        let task = JobTask {
+            job_id: job.id.clone(), launch: kron.runner.prepare(s.paths, job), reports: report_to.share(), waker: waker.share()
+        }
+        match move std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, { move t => run_job(move t) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let JobTask { job_id, launch: _, reports: sink, waker: w } = move arg
+                let failure = kron.Error.from_io(error).context("failed to start job")
+                let _ = sink.send(Report.Finished { job_id, outcome: kron.runner.Outcome { stderr: failure.message.clone(), error: .Some(failure) } })
+                w.wake()
+                sink.release()
+                w.release()
+            }
+        }
+    }
+}
+
+/// Fire-and-forget: deliver to every configured provider in the background.
+priv fn State.alert_all(s: State, subject: str, body: str, mut threads: Vec<std.sys.Thread<()>>)
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let providers: Vec<kron.config.AlertProvider> = kron.config.load_alerts(s.paths) catch {
+        e => {
+            std.Log.warn("failed to load alert config: ${e.message}")
+            return
+        }
+    }
+    for provider in providers {
+        let alert = kron.notify.Alert {
+            provider: provider.clone(), subject: subject.clone(), body: body.clone()
+        }
+        match move std.sys.Thread.spawn(move alert, std.sys.Thread.Options {}, { move a => deliver(move a) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(e) => std.Log.warn("failed to send alert: ${e.error.kind.message()}", [.Str("provider", provider.kind())])
+        }
+    }
+}
+
+/// Records a finished run, removes a one-time job, and alerts if the job asks for it. Answers
+/// whether the job set changed.
+priv fn State.finish(mut s: State, job_id: str, outcome: kron.runner.Outcome, mut threads: Vec<std.sys.Thread<()>>) -> bool
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let index = s.active.find_index({ a => a.job.id == job_id }) ?? return false
+    let Active { job, run, pid: _ } = s.active.swap_remove(index) ?? return false
+    kron.runner.finish_record(mut run, outcome)
+    kron.runner.log_store_failure("failed to record run result", try record(s.paths, run))
+    if outcome.error is .Some(e) { std.Log.warn("job execution failed: ${e.message}", [.Str("job", job.label())]) }
+    if run.status is .Success { let _ = s.silenced.remove(job.id) }
+    if job.once {
+        std.Log.info("one-time job completed, removing it", [.Str("job", job.label())])
+        kron.config.delete_job(s.paths, job.id) catch {
+            e => std.Log.warn("failed to remove one-time job: ${e.message}", [.Str("job", job.label())])
+        }
+    }
+    if job.alert is .Some(alert) {
+        let is_wanted = if outcome.success { alert.on_success } else { alert.on_failure }
+        if is_wanted {
+            let verb = if outcome.success { "succeeded" } else { "failed" }
+            let exit = if run.exit_code is .Some(code) { "$code" } else { "unknown" }
+            let stderr = run.stderr[..run.stderr.floor_char_boundary(std.num.min(ALERT_STDERR_MAX, run.stderr.len()))].clone()
+            s.alert_all("kron job $verb: ${job.label()}", "Command: ${job.command}\nExit code: $exit\nStderr: $stderr", mut threads)
+        }
+    }
+    job.once
+}
+
+/// Dead-man switch: alert once for each job with `on_silence` that hasn't run within that window.
+/// Re-armed when the job next succeeds.
+priv fn State.check_silence(mut s: State, mut threads: Vec<std.sys.Thread<()>>)
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let watched = [c.job.clone() for c in s.jobs if c.job.alert is .Some(_) && !s.silenced.contains(c.job.id)]
+    for job in watched {
+        let .Some(alert) = job.alert else { continue }
+        let .Some(limit) = alert.on_silence else { continue }
+        let .Some(window_secs) = kron.config.parse_duration(limit) else { continue }
+        let label = job.label()
+        let last = match move try last_run(s.paths, job.id) {
+            .Ok(last) => last
+            .Err(e) => {
+                std.Log.warn("silence check failed: ${e.message}", [.Str("job", label)])
+                continue
+            }
+        }
+        let body = if last is .Some(started_at) {
+            let elapsed_ns = std.sys.Clock.wall().ns - started_at.ns
+            let window_ns = std.num.min(window_secs, 9_000_000_000).to_i64() * SECOND_NS.to_i64()
+            if elapsed_ns <= window_ns { continue }
+            "Job '$label' has not run in ${elapsed_ns / SECOND_NS.to_i64() / 3600}h (threshold: $limit)."
+        } else {
+            "Job '$label' has never run and on_silence is set."
+        }
+        let _ = s.silenced.insert(job.id.clone())
+        std.Log.info("firing silence alert", [.Str("job", label)])
+        s.alert_all("kron job silent: $label", body, mut threads)
+    }
+}
+
+/// When the job last started.
+priv fn last_run(paths: kron.config.Paths, id: str) -> Option<std.time.Timestamp> needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    let store = kron.store.Store.open(paths.db())?
+    let runs = try store.runs(.Some(id.clone()), 1, false)
+    store.close()
+    if runs?.get_view(0) is .Some(run) { .Some(run.started_at) } else { .None }
+}
+
+priv fn prune(paths: kron.config.Paths) needs { std.sys.Clock, std.sys.Fs, std.Log } {
+    let retention: kron.config.Retention = kron.config.load_retention(paths) catch {
+        e => {
+            std.Log.warn("failed to load config: ${e.message}")
+            return
+        }
+    }
+    match move try prune_history(paths, retention) {
+        .Ok(0) => ()
+        .Ok(n) => std.Log.info("pruned old run records", [.Int("deleted", n)])
+        .Err(e) => std.Log.warn("failed to prune runs: ${e.message}")
+    }
+}
+
+priv fn prune_history(paths: kron.config.Paths, retention: kron.config.Retention) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    let store = kron.store.Store.open(paths.db())?
+    let deleted = try store.prune_runs(retention)
+    store.close()
+    deleted?
+}
+
+/// The start of the minute `t` is in.
+priv fn minute_of(t: std.time.Timestamp) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.ns - t.ns % TICK_NS.to_i64() }
+}
+
+/// Run until SIGINT/SIGTERM, then call `on_stop` and end the process. SIGHUP reloads job configs
+/// immediately. `signals` must be open before the first thread starts, and is best opened before
+/// the PID file names this process, so an early reload can't kill it.
+pub fn run(paths: kron.config.Paths, move signals: std.sys.SignalWatcher, on_stop: () -> ())
+    needs {
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.sys.Threads, kron.native.Libc,
+    } fails { std.sys.IoError } {
+    defer signals.close() ?? ()
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable))?
+    }
+    let waker = poller.waker(REPORT_TOKEN)?
+    defer waker.release()
+    let reports: std.sync.Channel<Report> = std.sync.Channel.new(0)
+    defer reports.release()
+    // The channel closes when its last sink goes, so the loop holds one: otherwise a quick job that
+    // ends before the next one starts would close it, and later reports would be lost.
+    let report_to = reports.sink()
+    defer report_to.release()
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    defer join_all(move threads)
+
+    let s = State { paths: paths.clone(), jobs: load_jobs(paths) }
+    std.Log.info("scheduler started", [.Uint("jobs", s.jobs.len())])
+
+    // systemd (Type=notify, WatchdogSec=30): signal readiness, then ping every 15s.
+    let notify_socket = std.sys.Env.var("NOTIFY_SOCKET")
+    sd_notify(notify_socket, "READY=1")
+    let last_ping: u64 = 0
+    let last_tick = std.sys.Clock.now()
+    // Jobs fire on the first wake-up in each new minute, whatever woke us.
+    let fired_minute = minute_of(std.sys.Clock.wall())
+    let events: Vec<std.sys.PollEvent> = []
+    let is_stopping = false
+    while !is_stopping {
+        let now = std.sys.Clock.now()
+        if notify_socket is .Some(_) && (last_ping == 0 || now - last_ping >= WATCHDOG_NS) {
+            sd_notify(notify_socket, "WATCHDOG=1")
+            last_ping = now
+        }
+        let sleep = std.num.min(next_sleep(s.jobs, std.sys.Clock.wall()), TICK_NS - std.num.min(now - last_tick, TICK_NS))
+        if notify_socket is .Some(_) { sleep = std.num.min(sleep, WATCHDOG_NS - std.num.min(now - last_ping, WATCHDOG_NS)) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(sleep))?
+
+        let must_reload = false
+        while std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            if signal is .Hup { must_reload = true } else { is_stopping = true }
+        }
+        while reports.try_recv() is .Ok(report) {
+            match report {
+                .Started { job_id, pid } => for a in mut s.active { if a.job.id == job_id { a.pid = pid } }
+                .Finished { job_id, outcome } => if s.finish(job_id, outcome, mut threads) { must_reload = true }
+            }
+        }
+        reap(mut threads)
+        if is_stopping { break }
+        if must_reload { s.jobs = load_jobs(paths) }
+        let minute = minute_of(std.sys.Clock.wall())
+        if minute.ns > fired_minute.ns {
+            fired_minute = minute
+            s.fire_due(minute, report_to, waker, mut threads)
+        }
+        if std.sys.Clock.now() - last_tick >= TICK_NS {
+            last_tick = std.sys.Clock.now()
+            s.jobs = load_jobs(paths)
+            prune(paths)
+            s.check_silence(mut threads)
+        }
+    }
+    std.Log.info("scheduler shutting down")
+    on_stop()
+    // Running jobs die with the daemon, as the Rust kron's do. Their threads may be waiting on
+    // output pipes that outlive them, so the process ends here rather than joining.
+    for a in s.active {
+        if a.pid > 0 { std.sys.Process.kill(a.pid.to_u64(), std.sys.SIGKILL) ?? () }
+    }
+    std.sys.Process.exit(0)
+}

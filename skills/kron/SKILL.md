@@ -5,7 +5,7 @@ description: Use kron, a modern cron replacement CLI for scheduling jobs with bu
 
 # kron — Modern Cron Replacement
 
-kron is a CLI-first, single-binary cron replacement written in Rust. It solves cron's observability black hole: every run is automatically captured with stdout, stderr, exit code, and duration. No silent failures.
+kron is a CLI-first, single-binary cron replacement written in Blood. It solves cron's observability black hole: every run is automatically captured with stdout, stderr, exit code, and duration. No silent failures.
 
 ## When to Use This Skill
 
@@ -18,10 +18,10 @@ kron is a CLI-first, single-binary cron replacement written in Rust. It solves c
 ## Installation
 
 ```bash
-cargo install kron
+curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh
 ```
 
-Single binary, zero runtime dependencies.
+Single binary for Linux (x86_64, arm64) and macOS (Apple Silicon). Alerts (Telegram, Slack, webhook) need `curl` on `PATH`.
 
 ## Core Commands
 
@@ -31,8 +31,8 @@ Single binary, zero runtime dependencies.
 # With a cron expression
 kron add --name backup "0 2 * * *" pg_dump mydb -f /backups/mydb.sql
 
-# With human-readable schedule
-kron add --name backup "every day at 2am" pg_dump mydb -f /backups/mydb.sql
+# With an alias: @hourly, @daily, @weekly, @monthly, @yearly
+kron add --name backup @daily pg_dump mydb -f /backups/mydb.sql
 
 # Every minute (for testing)
 kron add --name heartbeat "* * * * *" echo "alive"
@@ -47,14 +47,14 @@ kron add --once --name reminder "30 17 * * *" ./notify.sh
 kron add -w /app --name migrate "0 4 * * *" ./migrate.sh
 ```
 
-The `--name` flag is optional. The schedule comes first (quoted cron expression or human-readable), then the command to run. One quoted argument is used as a raw shell command (`"a && b | c"`); several arguments are shell-quoted and joined. `PATH` is always captured at add time.
+The `--name` flag is optional. The schedule comes first (quoted cron expression or alias), then the command to run. One quoted argument is used as a raw shell command (`"a && b | c"`); several arguments are shell-quoted and joined. `PATH` is always captured at add time.
 
-A malformed cron expression (e.g. `60 2 * * *`) is rejected. It is never reinterpreted as English.
+A malformed cron expression (e.g. `60 2 * * *`) is rejected.
 
 ### Edit a job
 
 ```bash
-kron edit backup --schedule "every day at 3am"
+kron edit backup --schedule "0 3 * * *"
 kron edit backup --command "pg_dump mydb -f /backups/new.sql"
 kron edit backup --name nightly-backup
 kron edit backup --timeout 30m        # or --timeout none
@@ -214,7 +214,7 @@ on_silence = "1h"
 | `id` | Yes | 8-char hex ID (auto-generated) |
 | `name` | No | Human-friendly name (alphanumeric, hyphens, underscores, max 64) |
 | `command` | Yes | Shell command. Runs as `$SHELL -l <id>.sh`, so the login profile is loaded |
-| `schedule` | Yes | Cron expression (English input is converted at add/edit time) |
+| `schedule` | Yes | Cron expression or alias |
 | `working_dir` | No | Working directory for the command |
 | `enabled` | No | `true` (default) or `false` to disable without removing |
 | `timeout` | No | Max run duration: `"30"` (seconds), `"30s"`, `"5m"`, `"1h"` |

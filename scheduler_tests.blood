@@ -1,0 +1,45 @@
+namespace kron.scheduler
+
+priv fn cached(schedule: str, enabled: bool) -> CachedJob fails { kron.Error } {
+    CachedJob { job: kron.config.Job { id: "t", command: "x", schedule: schedule.clone(), enabled }, cron: kron.cron.parse(schedule)? }
+}
+
+test "sleeps until the next job, capped at a minute" {
+    provide { std.sys.Clock.Fixed } {
+        let on_the_minute = std.time.parse_rfc3339("2026-03-23T08:00:00Z")?
+        let later = std.time.parse_rfc3339("2026-03-23T08:00:40Z")?
+        assert next_sleep([], on_the_minute) == TICK_NS
+        assert next_sleep([cached("0 0 1 1 *", true)?], on_the_minute) == TICK_NS
+        assert next_sleep([cached("* * * * *", false)?], later) == TICK_NS
+        // 20s until 08:01:00, plus the 1s landing buffer.
+        assert next_sleep([cached("0 0 1 1 *", true)?, cached("* * * * *", true)?], later) == 21 * SECOND_NS
+    }
+}
+
+/// Runs `task` to its end and answers how many reports are waiting.
+priv fn reports_after(ch: std.sync.Channel<Report>) -> u64 {
+    let seen: u64 = 0
+    while ch.try_recv() is .Ok(_) { seen += 1 }
+    seen
+}
+
+test "a job that ends before the next one starts does not close the report channel" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let waker = poller.waker(REPORT_TOKEN)?
+        defer waker.release()
+        let ch: std.sync.Channel<Report> = std.sync.Channel.new(0)
+        defer ch.release()
+        let report_to = ch.sink()
+        defer report_to.release()
+        for id in ["first", "second"] {
+            let command = std.sys.command("/bin/sh")
+            command.args = ["-c", "exit 3"]
+            let launch = kron.runner.Launch { command, timeout_secs: 5 }
+            run_job(JobTask { job_id: id.clone(), launch, reports: report_to.share(), waker: waker.share() })
+            // One when it starts, one when it ends.
+            assert reports_after(ch) == 2
+        }
+    }
+}

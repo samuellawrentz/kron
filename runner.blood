@@ -1,0 +1,150 @@
+/// Executes jobs in the user's login shell and records every run.
+namespace kron.runner
+
+/// Maximum bytes captured from stdout or stderr per run.
+pub const MAX_OUTPUT_BYTES: u64 = 1_048_576
+
+/// A job made ready to start: everything that depends on this process's environment is resolved, so
+/// a worker thread can run it.
+pub struct Launch {
+    pub command: std.sys.Command
+    /// Seconds, or `0` for no limit.
+    pub timeout_secs: u64
+}
+
+/// How a run ended. `error` is set when the job could not be started or timed out.
+pub struct Outcome {
+    pub exit_code: Option<i64> = .None
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub success: bool = false
+    pub error: Option<kron.Error> = .None
+}
+
+pub fn truncate_output(bytes: [u8]) -> str {
+    let out = std.text.from_utf8_lossy(bytes)
+    if out.len() <= MAX_OUTPUT_BYTES { return out }
+    "${out[..out.floor_char_boundary(MAX_OUTPUT_BYTES)]}\n... [truncated, ${out.len()} bytes total]"
+}
+
+/// Run a job's `.sh` script (or its inline command if the script is missing) under `$SHELL -l`, so
+/// the user's shell profile is loaded.
+pub fn prepare(paths: kron.config.Paths, job: kron.config.Job) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let command = std.sys.command(std.sys.Env.var("SHELL") ?? "sh")
+    command.args.push("-l")
+    let script = paths.script(job.id)
+    if std.sys.Fs.exists(script) ?? false {
+        command.args.push(script)
+    } else {
+        command.args.push("-c")
+        command.args.push(job.command.clone())
+    }
+    if job.working_dir is .Some(dir) { command.cwd = dir.clone() }
+    if job.env is .Some(extra) { command.env = .Some(merged_env(extra)) }
+    let timeout_secs = if job.timeout is .Some(limit) { kron.config.parse_duration(limit) ?? 0 } else { 0 }
+    Launch { command, timeout_secs }
+}
+
+/// This process's environment as `KEY=VALUE`, with `extra` replacing or added.
+priv fn merged_env(extra: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if !extra.contains(name) { out.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    extra.for_each { name, value => out.push("$name=$value") }
+    out
+}
+
+priv enum Halt {
+    TimedOut
+    Io { error: std.sys.IoError }
+}
+
+/// Starts `launch` in its own process group, tells `on_start` its pid, and waits for it to end and
+/// for its output streams to close. A timeout kills the whole group.
+pub fn execute(launch: Launch, on_start: u32 -> ()) -> Outcome needs { std.sys.Clock, std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Inherit, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(launch.command, options) catch {
+        e => return failed(kron.Error.from_io(e).context("failed to start job"))
+    }
+    on_start(child.pid())
+    let deadline: Option<u64> = if launch.timeout_secs == 0 {
+        .None
+    } else {
+        .Some(std.sys.Clock.now() + std.num.min(launch.timeout_secs, 1_000_000_000) * 1_000_000_000)
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    match try collect(mut child, deadline, mut out, mut err) {
+        .Ok(exit) => {
+            // Already reaped: closing only gives the handle back.
+            let status = child.close_exit() ?? exit
+            let code: Option<i64> = if status is .Code(n) { .Some(n.to_i64()) } else { .None }
+            Outcome { exit_code: code, stdout: truncate_output(out), stderr: truncate_output(err), success: code == .Some(0) }
+        }
+        .Err(halt) => {
+            child.abort()
+            failed(match halt {
+                .TimedOut => kron.Error.msg("timed out after ${launch.timeout_secs}s")
+                .Io(e) => kron.Error.from_io(e)
+            })
+        }
+    }
+}
+
+priv fn failed(move error: kron.Error) -> Outcome {
+    Outcome { stderr: error.message.clone(), error: .Some(move error) }
+}
+
+/// Nanoseconds until `deadline`.
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Halt } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Halt.TimedOut }
+    deadline - now
+}
+
+/// Reads both streams to their ends, then waits for the exit.
+priv fn collect(
+    mut child: std.sys.IoChild, deadline: Option<u64>, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes,
+) -> std.sys.Exit needs { std.sys.Clock } fails { Halt } {
+    try {
+        if deadline is .Some(at) {
+            while child.read_stdout_within(mut out, remaining(at)?)? > 0 {}
+            while child.read_stderr_within(mut err, remaining(at)?)? > 0 {}
+            loop {
+                if child.wait_within(remaining(at)?)? is .Some(exit) { return exit }
+            }
+        }
+        while child.read_stdout_some(mut out)? > 0 {}
+        while child.read_stderr_some(mut err)? > 0 {}
+        loop {
+            if child.wait_within(3_600_000_000_000)? is .Some(exit) { return exit }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail if kind is .TimedOut { Halt.TimedOut } else { Halt.Io(std.sys.io(kind, path)) }
+        Halt.TimedOut => fail Halt.TimedOut
+        Halt.Io(error) => fail Halt.Io(error)
+    }
+}
+
+/// The record of a run of `job` starting now.
+pub fn start_record(job: kron.config.Job) -> kron.store.RunRecord needs { std.sys.Clock, std.sys.Random } fails { kron.Error } {
+    kron.store.RunRecord {
+        id: kron.config.random_id()?, job_id: job.id.clone(), job_name: job.label(), started_at: std.sys.Clock.wall()
+    }
+}
+
+/// Fills in `run` from how it ended.
+pub fn finish_record(mut run: kron.store.RunRecord, outcome: Outcome) needs { std.sys.Clock } {
+    run.finished_at = .Some(std.sys.Clock.wall())
+    run.status = if outcome.success { .Success } else { .Failed }
+    run.exit_code = outcome.exit_code
+    run.stdout = outcome.stdout.clone()
+    run.stderr = outcome.stderr.clone()
+}
+
+/// Logs a history write that failed; the job itself goes on.
+pub fn log_store_failure(what: str, result: Result<(), kron.Error>) needs { std.Log } {
+    if result is .Err(e) { std.Log.error("$what: ${e.message}") }
+}

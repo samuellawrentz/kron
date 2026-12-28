@@ -1,0 +1,89 @@
+namespace kron.store
+
+priv fn seconds_ago(n: i64) -> std.time.Timestamp needs { std.sys.Clock } {
+    std.time.Timestamp { ns: std.sys.Clock.wall().ns - n * 1_000_000_000 }
+}
+
+priv fn run(id: str, job_id: str, status: RunStatus, ago: i64) -> RunRecord needs { std.sys.Clock } {
+    RunRecord {
+        id: id.clone(), job_id: job_id.clone(), job_name: "$job_id-name", started_at: seconds_ago(ago), stdout: "out", status
+    }
+}
+
+test "insert, update and query runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kron-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open(dir.join("kron.db")?)?
+        defer s.close()
+        let first = run("r1", "a", .Running, 10)
+        s.insert_run(first)?
+        first.status = .Success
+        first.exit_code = .Some(0)
+        first.finished_at = .Some(seconds_ago(0))
+        s.update_run(first)?
+        s.insert_run(run("r2", "a", .Failed, 5))?
+        s.insert_run(run("r3", "b", .Success, 1))?
+
+        let a = s.runs(.Some("a"), 10, true)?
+        assert a.len() == 2
+        assert a[0].status == .Failed
+        assert a[1].exit_code == .Some(0)
+        assert a[1].stdout == "out"
+        assert a[1].started_at == first.started_at
+        assert s.runs(.Some("a"), 10, false)?[0].stdout.is_empty()
+        assert s.runs(.Some("a-name"), 10, true)?.len() == 2
+        assert s.runs(.None, 10, true)?[0].job_id == "b"
+        assert s.runs(.None, 2, true)?.len() == 2
+
+        let counts = s.run_counts()?
+        assert counts[0].job_id == "a" && counts[0].successes == 1 && counts[0].total == 2
+        let last = s.last_run_per_job()?
+        assert last.len() == 2
+        assert last.any({ r => r.job_id == "a" && r.status is .Failed })
+        assert (try s.update_run(run("zzz", "z", .Failed, 0))).is_err()
+    }
+}
+
+test "prune by age and by count" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kron-prune")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = Store.open(dir.join("kron.db")?)?
+        defer s.close()
+        for i in 0..5i64 {
+            s.insert_run(run("a$i", "a", .Success, i))?
+            s.insert_run(run("b$i", "b", .Success, i))?
+        }
+        s.insert_run(run("c", "c", .Success, 40 * 86_400))?
+        assert s.prune_runs(kron.config.Retention { max_runs_per_job: 0, max_age_days: 30 })? == 1
+        assert s.prune_runs(kron.config.Retention { max_runs_per_job: 3, max_age_days: 0 })? == 4
+        let a = s.runs(.Some("a"), 10, false)?
+        assert a.len() == 3
+        assert a[0].id == "a0" && a[2].id == "a2"
+        assert s.prune_runs(kron.config.Retention { max_runs_per_job: 0, max_age_days: 0 })? == 0
+    }
+}
+
+test "a new database is migrated and private, and a newer schema is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kron-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.join("data")?, "kron.db")
+        let s = Store.open(path)?
+        s.close()
+        let db = bsqlite.Database.open_rw_trusted(path)?
+        let version = try db.query("PRAGMA user_version")
+        let marked = try db.exec("PRAGMA user_version = 99")
+        bsqlite.Database.close(move db)
+        assert integer(version?, 0, 0) == .Some(2) && marked.is_ok()
+        assert std.sys.Fs.stat(path)?.mode.to_u32() & 0o777 == 0o600
+        match move try Store.open(path) {
+            .Ok(newer) => {
+                newer.close()
+                assert false
+            }
+            .Err(e) => assert e.message == "database schema v99 is newer than this kron supports; upgrade kron"
+        }
+    }
+}

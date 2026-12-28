@@ -1,0 +1,114 @@
+namespace kron.config
+
+priv const MINIMAL: str = "[job]\nid = \"abc12345\"\ncommand = \"echo hi\"\nschedule = \"* * * * *\"\n"
+
+priv fn refusal(text: str) -> str {
+    match try parse_job(text) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "optional job fields have defaults" {
+    let job = parse_job(MINIMAL)?
+    assert job.enabled
+    assert !job.once
+    assert job.name is .None && job.alert is .None && job.env is .None
+    assert refusal("[job]\ncommand = \"x\"\nschedule = \"x\"\n").contains("missing field 'id'")
+    let .Some(alert) = parse_job("$MINIMAL[job.alert]\n")?.alert else { fail kron.Error.msg("no alert") }
+    assert alert.on_failure && !alert.on_success && alert.on_silence is .None
+}
+
+test "a rendered job reads back the same" {
+    let job = parse_job(MINIMAL)?
+    job.name = .Some("n")
+    job.once = true
+    job.timeout = .Some("5m")
+    job.command = "printf 'a\\n' \"b\"\nsecond \\ line"
+    let env: Map<str, str> = Map.new()
+    env.insert("K", "V")
+    env.insert("odd key", "tab\t\"'\x01")
+    job.env = .Some(env)
+    job.alert = .Some(JobAlert { on_silence: .Some("1h") })
+    let back = parse_job(render_job(job))?
+    assert back.name == .Some("n")
+    assert back.once
+    assert back.timeout == .Some("5m")
+    assert back.command == job.command
+    assert render_job(back) == render_job(job)
+}
+
+test "job files written by the Rust kron load" {
+    // Its TOML writer picks literal and multi-line quoting.
+    let job = parse_job("[job]\nid = \"a1b2c3d4\"\ncommand = '''\necho \"q\"\nsecond \\ line'''\nschedule = \"0 2 */1 * ?\"\nenabled = true\nonce = false\n\n[job.env]\nPATH = \"/bin\"\n")?
+    assert job.command == "echo \"q\"\nsecond \\ line"
+    let .Some(env) = job.env else { fail kron.Error.msg("no env") }
+    assert env.lookup("PATH") == .Some("/bin")
+}
+
+test "a bad job file is refused with a reason" {
+    assert refusal("not = [valid").starts_with("invalid TOML at line 1, column ")
+    assert refusal("x = 1\n") == "missing field 'job'"
+    assert refusal("[job]\nid = \"a\"\ncommand = 5\n").starts_with("field 'command' has the wrong type")
+    assert refusal("${MINIMAL}timeout = \"5x\"\n").contains("invalid duration \"5x\"")
+}
+
+test "durations" {
+    for text in ["30", "30s", "5m", "1h", "0", "0s"] { assert parse_seconds(text) is .Some(_) }
+    for text in ["", "abc", "1x", "5 m", "1H", "1.5h", "-1s", "h"] { assert parse_seconds(text) is .None }
+    assert parse_duration("90") == .Some(90)
+    assert parse_duration("5m") == .Some(300)
+    assert parse_duration("2h") == .Some(7200)
+    assert parse_duration("0m") == .None
+    assert parse_job("$MINIMAL[job.alert]\non_silence = \"1h\"\n")?.alert is .Some(_)
+    assert refusal("$MINIMAL[job.alert]\non_silence = \"2d\"\n").contains("invalid duration \"2d\"")
+}
+
+test "job names" {
+    for name in ["backup", "my-job", "test_123", "a".repeat(64)] { assert (try validate_job_name(name)).is_ok() }
+    for name in ["", "..", "../etc/passwd", "a/b", "my job", "my.job", "a@b", "a".repeat(65)] {
+        assert (try validate_job_name(name)).is_err()
+    }
+}
+
+test "short ids are 8 hex characters" {
+    provide { std.sys.Random.Live } {
+        let id = short_id()?
+        assert id.len() == 8
+        for i in 0..8 { assert std.text.is_ascii_hexdigit(id.byte(i)) }
+    }
+}
+
+test "alert providers read and write" {
+    let text = "[[provider]]\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"c\"\n\n[[provider]]\ntype = \"slack\"\nwebhook_url = \"s\"\n\n[[provider]]\ntype = \"webhook\"\nurl = \"w\"\n\n"
+    let providers = parse_alerts(text)?
+    assert std.text.join([p.kind() for p in providers], ",") == "Telegram,Slack,Webhook"
+    assert render_alerts(providers) == text
+    assert render_alerts([]) == ""
+    assert parse_alerts("provider = []\n")?.is_empty()
+}
+
+test "retention defaults fill what config.toml leaves out" {
+    let r = parse_retention("[retention]\nmax_age_days = 7\n")?
+    assert r == Retention { max_runs_per_job: 100, max_age_days: 7 }
+    assert parse_retention("")? == Retention {}
+}
+
+priv fn paths_with(vars: [(str, str)]) -> str {
+    provide { std.sys.Env.Test } {
+        for i in 0..vars.len() { std.sys.Env.Test.set(vars[i].0, vars[i].1) }
+        match try Paths.from_env() {
+            .Ok(p) => "${p.config_dir} ${p.data_dir}"
+            .Err(e) => e.message.clone()
+        }
+    }
+}
+
+@target(os: "linux")
+test "HOME is only needed when an XDG directory is missing" {
+    assert paths_with([("XDG_CONFIG_HOME", "/c"), ("XDG_DATA_HOME", "/d")]) == "/c/kron /d/kron"
+    assert paths_with([("HOME", "/h")]) == "/h/.config/kron /h/.local/share/kron"
+    assert paths_with([("HOME", "/h"), ("XDG_CONFIG_HOME", "relative"), ("XDG_DATA_HOME", "/d")]) == "/h/.config/kron /d/kron"
+    assert paths_with([("XDG_CONFIG_HOME", "/c")]) == "HOME is not set"
+    assert paths_with([("XDG_DATA_HOME", "/d")]) == "HOME is not set"
+}

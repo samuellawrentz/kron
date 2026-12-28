@@ -1,0 +1,16 @@
+namespace kron.commands.jobs
+
+priv fn quoted(args: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..args.len() { out.push(shell_quote(args[i])) }
+    std.text.join(out, " ")
+}
+
+test "shell quoting" {
+    assert quoted(["echo", "hello"]) == "echo hello"
+    assert quoted(["/usr/bin/x.sh", "--flag=value", "a,b"]) == "/usr/bin/x.sh --flag=value a,b"
+    assert quoted(["notify", "💧 Drink water!"]) == "notify '💧 Drink water!'"
+    assert quoted(["echo", "it's"]) == "echo 'it'\\''s'"
+    assert quoted(["cmd", "", "arg"]) == "cmd '' arg"
+    assert quoted(["echo", "$$HOME", "*.txt", "a|b"]) == "echo '$$HOME' '*.txt' 'a|b'"
+}

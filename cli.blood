@@ -1,0 +1,117 @@
+/// kron's commands and flags.
+namespace kron.cli
+
+@derive(cli.Command)
+pub struct AddArgs {
+    @cli.Command(positional: true, help: "Cron expression (\"0 2 * * *\") or alias (@hourly, @daily, @weekly, @monthly, @yearly)")
+    pub schedule: str
+    @cli.Command(positional: true, trailing_var_arg: true, allow_hyphen_values: true, help: "Command to execute")
+    pub command: Vec<str>
+    @cli.Command(short: "n", help: "Optional human-friendly job name")
+    pub name: Option<str>
+    @cli.Command(short: "w", help: "Working directory")
+    pub working_dir: Option<str>
+    @cli.Command(help: "Capture current environment variables")
+    pub capture_env: bool
+    @cli.Command(help: "Run this job only once, then auto-remove it")
+    pub once: bool
+}
+
+@derive(cli.Command)
+pub struct EditArgs {
+    @cli.Command(positional: true, help: "Job name or ID prefix")
+    pub job: str
+    @cli.Command(help: "New cron schedule")
+    pub schedule: Option<str>
+    @cli.Command(help: "New command")
+    pub command: Option<str>
+    @cli.Command(help: "New job name")
+    pub name: Option<str>
+    @cli.Command(help: "New timeout (e.g., \"5m\", \"1h\", or \"none\" to clear)")
+    pub timeout: Option<str>
+    @cli.Command(help: "New working directory")
+    pub working_dir: Option<str>
+    @cli.Command(conflicts: "disable", help: "Enable the job")
+    pub enable: bool
+    @cli.Command(help: "Disable the job")
+    pub disable: bool
+    @cli.Command(conflicts: "no_once", help: "Mark as a one-time job (auto-removes after running)")
+    pub once: bool
+    @cli.Command(help: "Remove the one-time flag")
+    pub no_once: bool
+}
+
+@derive(cli.Command)
+pub enum AlertCommand {
+    @cli.Command(help: "Add a Telegram alert provider")
+    AddTelegram {
+        @cli.Command(help: "Bot token") token: str
+        @cli.Command(help: "Chat ID") chat_id: str
+    }
+    @cli.Command(help: "Add a Slack alert provider")
+    AddSlack { @cli.Command(help: "Webhook URL") webhook_url: str }
+    @cli.Command(help: "Add a webhook alert provider")
+    AddWebhook { @cli.Command(help: "Webhook URL") url: str }
+    @cli.Command(help: "List configured alert providers")
+    List
+    @cli.Command(help: "Send a test notification to all providers")
+    Test
+    @cli.Command(help: "Remove an alert provider by index")
+    Remove { @cli.Command(positional: true, help: "Provider index (from 'kron alert list')") index: u64 }
+}
+
+@derive(cli.Command, Copy)
+pub enum DaemonCommand {
+    @cli.Command(help: "Start the daemon")
+    Start { @cli.Command(short: "f", help: "Run in foreground") foreground: bool }
+    @cli.Command(help: "Stop the running daemon")
+    Stop
+    @cli.Command(help: "Restart the running daemon")
+    Restart
+    @cli.Command(help: "Install as a system service (survives restarts)")
+    Install
+    @cli.Command(help: "Uninstall the system service")
+    Uninstall
+    @cli.Command(help: "Show whether the daemon is running")
+    Status
+}
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Manage alert providers")
+    Alert(AlertCommand)
+    @cli.Command(help: "Add a new scheduled job")
+    Add(AddArgs)
+    @cli.Command(help: "List all jobs")
+    List
+    @cli.Command(help: "Show job status summary")
+    Status
+    @cli.Command(help: "Show run history for a job")
+    History {
+        @cli.Command(positional: true, help: "Job ID or name (shows all jobs if omitted)") job: Option<str>
+        @cli.Command(short: "n", help: "Number of runs to show") count: u64 = 10
+    }
+    @cli.Command(help: "Show logs from a job run")
+    Logs {
+        @cli.Command(positional: true, help: "Job ID or name (defaults to most recent run across all jobs)") job: Option<str>
+        @cli.Command(help: "Run number (1 = most recent)") run: u64 = 1
+    }
+    @cli.Command(help: "Force-run a job immediately")
+    Run { @cli.Command(positional: true, help: "Job ID or name") job: str }
+    @cli.Command(help: "Edit a job in-place (preserves ID and history)")
+    Edit(EditArgs)
+    @cli.Command(help: "Remove a job")
+    Remove { @cli.Command(positional: true, help: "Job ID or name") job: str }
+    @cli.Command(help: "Import jobs from system crontab")
+    Import { @cli.Command(help: "Import all entries without prompting for selection") all: bool }
+    @cli.Command(help: "Manage the scheduler daemon")
+    Daemon(DaemonCommand)
+}
+
+/// Cron, but it actually tells you what happened
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "v", count: true, help: "Increase verbosity (-v, -vv, -vvv)")
+    pub verbose: u64
+    pub command: Command
+}

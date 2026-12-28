@@ -1,0 +1,51 @@
+namespace kron.runner
+
+test "output is truncated on a character boundary" {
+    assert truncate_output("hello") == "hello"
+    let exact = "z".repeat(MAX_OUTPUT_BYTES)
+    assert truncate_output(exact) == exact
+    // A 3-byte character straddling the limit must not trap or be split.
+    let kept = "a".repeat(MAX_OUTPUT_BYTES - 1)
+    let long = "$kept€tail"
+    assert truncate_output(long) == "$kept\n... [truncated, ${long.len()} bytes total]"
+}
+
+priv fn shell(script: str, timeout_secs: u64) -> Launch {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", script.clone()]
+    Launch { command, timeout_secs }
+}
+
+test "a run captures both streams and the exit code" {
+    provide { std.sys.Host } {
+        let o = execute(shell("echo out; echo err >&2; exit 3", 0), { _ => () })
+        assert o.stdout == "out\n" && o.stderr == "err\n"
+        assert o.exit_code == .Some(3) && !o.success && o.error is .None
+        assert execute(shell("kill -9 $$$$", 0), { _ => () }).exit_code is .None
+    }
+}
+
+@target(os: "linux") @timeout(ms: 10000)
+test "a timeout kills the whole process group" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("kron-timeout")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lock = dir.join("lock")?
+        // Every process in the group holds the lock, so it comes free only once all are gone.
+        let o = execute(shell("exec 9>$lock; flock 9; sleep 60 & sleep 60", 1), { _ => () })
+        let .Some(e) = o.error else { fail std.NotFound {} }
+        assert e.message == "timed out after 1s" && o.stderr == "timed out after 1s"
+        let fd = std.sys.Fs.open(lock, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert (try std.sys.Fs.lock(fd, .Exclusive)).is_ok()
+    }
+}
+
+test "a missing working directory is a start failure" {
+    provide { std.sys.Host } {
+        let launch = shell("true", 0)
+        launch.command.cwd = "/nonexistent-kron"
+        let .Some(e) = execute(launch, { _ => () }).error else { fail std.NotFound {} }
+        assert e.message == "failed to start job: No such file or directory"
+    }
+}

@@ -6,7 +6,7 @@
   <title>kron &mdash; Cron, but it actually tells you what happened</title>
   <meta name="description" content="A modern cron replacement. Single binary, zero config observability, built-in alerting. Never wonder if your job ran again.">
   <meta property="og:title" content="kron - Modern Cron Replacement">
-  <meta property="og:description" content="Cron, but it actually tells you what happened. Single binary, zero dependencies.">
+  <meta property="og:description" content="Cron, but it actually tells you what happened. Single binary, written in Blood.">
   <meta property="og:type" content="website">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -814,7 +814,7 @@
       <li><a href="#problems">Why</a></li>
       <li><a href="#features">Features</a></li>
       <li><a href="#agents">Agents</a></li>
-      <li><a href="#rust">Rust</a></li>
+      <li><a href="#blood">Blood</a></li>
       <li><a href="#commands">Commands</a></li>
       <li><a href="#install">Install</a></li>
     </ul>
@@ -971,7 +971,7 @@
         <div class="feature-card reveal">
           <span class="feature-icon">&#x1F4E6;</span>
           <h3>Single binary</h3>
-          <p>One file. No runtime. No dependencies. <code>cargo install kron</code> or download the binary. Done in seconds.</p>
+          <p>One file. No runtime. No dependencies. Run the install script or download the binary. Done in seconds.</p>
         </div>
         <div class="feature-card reveal">
           <span class="feature-icon">&#x1F504;</span>
@@ -986,7 +986,7 @@
         <div class="feature-card reveal">
           <span class="feature-icon">&#x26A1;</span>
           <h3>7ms cold start</h3>
-          <p>Written in Rust. 7.4MB binary. ~7ms startup. Low memory footprint. Runs on the cheapest VPS you have.</p>
+          <p>Written in Blood. 6.6MB binary. ~7ms startup. Low memory footprint. Runs on the cheapest VPS you have.</p>
         </div>
       </div>
     </div>
@@ -1051,19 +1051,19 @@
     </div>
   </section>
 
-  <!-- Rust / Performance -->
-  <section id="rust" style="background: var(--bg-surface); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
+  <!-- Blood / Performance -->
+  <section id="blood" style="background: var(--bg-surface); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
     <div class="section-inner" style="text-align: center;">
-      <div class="section-label reveal">Why Rust</div>
+      <div class="section-label reveal">Why Blood</div>
       <h2 class="section-title reveal">Performance you can <span style="color: var(--orange);">feel</span></h2>
-      <p class="section-desc reveal" style="margin-left: auto; margin-right: auto;">Your scheduler shouldn't eat resources. kron is written in Rust — memory-safe, blazing fast, and compiled to a single static binary. No runtime. No garbage collector. No surprises.</p>
+      <p class="section-desc reveal" style="margin-left: auto; margin-right: auto;">Your scheduler shouldn't eat resources. kron is written in Blood and compiled to a single native binary. No runtime. No garbage collector. No surprises.</p>
       <div class="rust-stats reveal" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1.5rem; max-width: 800px; margin: 0 auto;">
         <div class="rust-stat" style="padding: 2rem 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated);">
           <div style="font-family: var(--font-mono); font-size: 2.5rem; font-weight: 700; color: var(--orange); line-height: 1;">7ms</div>
           <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">cold start</div>
         </div>
         <div class="rust-stat" style="padding: 2rem 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated);">
-          <div style="font-family: var(--font-mono); font-size: 2.5rem; font-weight: 700; color: var(--orange); line-height: 1;">7.4MB</div>
+          <div style="font-family: var(--font-mono); font-size: 2.5rem; font-weight: 700; color: var(--orange); line-height: 1;">6.6MB</div>
           <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">binary size</div>
         </div>
         <div class="rust-stat" style="padding: 2rem 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated);">
@@ -1075,7 +1075,7 @@
           <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">dependencies to install</div>
         </div>
       </div>
-      <p class="reveal" style="margin-top: 2rem; font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted);">Runs on the cheapest $5 VPS. Ships as a single binary. <span style="color: var(--orange);">cargo install kron</span> and you're done.</p>
+      <p class="reveal" style="margin-top: 2rem; font-family: var(--font-mono); font-size: 0.85rem; color: var(--text-muted);">Runs on the cheapest $5 VPS. Ships as a single binary. <span style="color: var(--orange);">curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh</span> and you're done.</p>
     </div>
   </section>
 
@@ -1107,10 +1107,10 @@
     <div class="section-inner" style="position: relative; z-index: 1;">
       <div class="section-label reveal" style="text-align: center;">Get started</div>
       <h2 class="section-title reveal" style="text-align: center;">Install in one command</h2>
-      <p class="section-desc reveal" style="text-align: center; margin-left: auto; margin-right: auto;">Works on Linux and macOS. Single binary, no dependencies.</p>
+      <p class="section-desc reveal" style="text-align: center; margin-left: auto; margin-right: auto;">Works on Linux and macOS (Apple Silicon). Single binary; alerts use curl.</p>
       <div class="install-box reveal">
         <div class="install-cmd" onclick="copyInstall(this)">
-          <span><span class="prompt">$</span> cargo install kron</span>
+          <span><span class="prompt">$</span> curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh</span>
           <button class="copy-btn" aria-label="Copy to clipboard">copy</button>
         </div>
         <div class="install-alt">
@@ -1134,7 +1134,7 @@
         <a href="https://github.com/samuellawrentz/kron/issues" target="_blank">Issues</a>
         <a href="https://github.com/samuellawrentz/kron/blob/main/LICENSE" target="_blank">MIT License</a>
       </div>
-      <div class="footer-copy">Built with Rust. Designed for reliability.</div>
+      <div class="footer-copy">Built with Blood. Designed for reliability.</div>
     </div>
   </footer>
 
@@ -1152,7 +1152,7 @@
 
     // Copy install command
     function copyInstall(el) {
-      navigator.clipboard.writeText('cargo install kron');
+      navigator.clipboard.writeText('curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh | sh');
       const btn = el.querySelector('.copy-btn');
       btn.textContent = 'copied!';
       setTimeout(() => btn.textContent = 'copy', 2000);
