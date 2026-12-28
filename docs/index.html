@@ -82,7 +82,7 @@
         radial-gradient(900px 700px at -6% 18%, rgba(92,18,28,0.14), transparent 55%);
     }
 
-    img { max-width: 100%; display: block; }
+    img { max-width: 100%; height: auto; display: block; }
 
     a { color: var(--ember); text-decoration: none; }
     a:hover { color: var(--bone); }
@@ -310,7 +310,7 @@
       z-index: 0;
       animation: breathe 5.2s ease-in-out infinite;
     }
-    .plate img { position: relative; z-index: 1; margin-inline: auto; mix-blend-mode: screen; }
+    .plate img { position: relative; z-index: 1; width: 100%; height: auto; aspect-ratio: 1 / 1; margin-inline: auto; mix-blend-mode: screen; }
     @keyframes breathe {
       0%, 100% { opacity: 0.55; }
       50%      { opacity: 1; }
