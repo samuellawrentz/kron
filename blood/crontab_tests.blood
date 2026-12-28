@@ -1,0 +1,35 @@
+namespace kron.crontab
+
+priv fn one(line: str) -> Entry fails { std.NotFound } {
+    let entries = parse(line)
+    if entries.len() != 1 { fail std.NotFound {} }
+    entries.get(0)?
+}
+
+test "standard entries" {
+    let plain = one("0 2 * * * /usr/bin/backup.sh")?
+    assert plain == Entry { schedule: "0 2 * * *", command: "/usr/bin/backup.sh", comment: .None }
+    let spaced = one("0  2 *\t* *   /usr/bin/backup.sh --flag")?
+    assert spaced.schedule == "0 2 * * *"
+    assert spaced.command == "/usr/bin/backup.sh --flag"
+    assert parse("0 2 * * * a\n*/5 * * * * b\n30 8 * * 1-5 c\n").len() == 3
+}
+
+test "blanks, comments, variables, @reboot and bare schedules are skipped" {
+    assert parse("# comment\n\nSHELL=/bin/bash\nPATH=/usr/bin\nMAILTO=a@b.c\n@reboot /x\n0 2 * * *\n").is_empty()
+}
+
+test "special shortcuts expand" {
+    let entries = parse("@hourly a\n@daily b\n@weekly c\n@monthly d\n@yearly e\n@annually f\n@midnight g\n")
+    let schedules = std.text.join([e.schedule.clone() for e in entries], "|")
+    assert schedules == "0 * * * *|0 0 * * *|0 0 * * 0|0 0 1 * *|0 0 1 1 *|0 0 1 1 *|0 0 * * *"
+}
+
+test "inline comments split off only outside quotes and after a space" {
+    let noted = one("0 2 * * * /usr/bin/backup.sh # nightly backup")?
+    assert noted.command == "/usr/bin/backup.sh"
+    assert noted.comment == .Some("nightly backup")
+    assert one("0 * * * * echo \"color=#ff0000\"")?.command == "echo \"color=#ff0000\""
+    assert one("0 * * * * echo 'a # b'")?.command == "echo 'a # b'"
+    assert one("0 * * * * curl x#anchor")?.command == "curl x#anchor"
+}

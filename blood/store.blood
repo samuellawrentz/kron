@@ -1,0 +1,278 @@
+/// SQLite run history, in the same file and schema as the Rust kron. Job definitions live in TOML;
+/// this only stores runs.
+namespace kron.store
+
+/// Applied in order; `PRAGMA user_version` records how many have run.
+/// Never edit or reorder: existing databases depend on the numbering.
+/// (The `jobs` table is a leftover from before TOML became the source of truth.)
+priv const MIGRATIONS: [str; 2] = [
+    "CREATE TABLE IF NOT EXISTS jobs (
+        id          TEXT PRIMARY KEY NOT NULL,
+        name        TEXT UNIQUE NOT NULL,
+        command     TEXT NOT NULL,
+        schedule    TEXT NOT NULL,
+        working_dir TEXT,
+        created_at  TEXT NOT NULL,
+        enabled     INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS runs (
+        id          TEXT PRIMARY KEY NOT NULL,
+        job_id      TEXT NOT NULL DEFAULT '',
+        job_name    TEXT NOT NULL,
+        started_at  TEXT NOT NULL,
+        finished_at TEXT,
+        exit_code   INTEGER,
+        stdout      TEXT NOT NULL DEFAULT '',
+        stderr      TEXT NOT NULL DEFAULT '',
+        status      TEXT NOT NULL DEFAULT 'running'
+    );
+    CREATE INDEX idx_runs_job_started ON runs(job_name, started_at DESC);",
+    "CREATE TABLE jobs_new (
+            id          TEXT PRIMARY KEY NOT NULL,
+            name        TEXT,
+            command     TEXT NOT NULL,
+            schedule    TEXT NOT NULL,
+            working_dir TEXT,
+            created_at  TEXT NOT NULL,
+            enabled     INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO jobs_new SELECT id, name, command, schedule, working_dir, created_at, enabled FROM jobs;
+        DROP TABLE jobs;
+        ALTER TABLE jobs_new RENAME TO jobs;
+        CREATE INDEX IF NOT EXISTS idx_runs_job_id ON runs(job_id, started_at DESC);",
+]
+
+/// How long to wait for another process's write to finish.
+priv const BUSY_TIMEOUT_SECS: i64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum RunStatus { Running, Success, Failed }
+
+pub fn RunStatus.text(s: RunStatus) -> str {
+    match s {
+        .Running => "running"
+        .Success => "success"
+        .Failed => "failed"
+    }
+}
+
+priv fn RunStatus.from_text(text: str) -> RunStatus {
+    match text {
+        "running" => .Running
+        "success" => .Success
+        _ => .Failed
+    }
+}
+
+pub struct RunRecord {
+    pub id: str
+    pub job_id: str
+    pub job_name: str
+    pub started_at: std.time.Timestamp
+    pub finished_at: Option<std.time.Timestamp> = .None
+    pub exit_code: Option<i64> = .None
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub status: RunStatus = .Running
+}
+
+pub fn RunRecord.display_name(run: RunRecord) -> str {
+    if run.job_name.is_empty() { run.job_id.clone() } else { run.job_name.clone() }
+}
+
+/// Successful and total runs of one job.
+pub struct RunCount {
+    pub job_id: str
+    pub successes: i64
+    pub total: i64
+}
+
+priv const COLUMNS: str = "id, job_id, job_name, started_at, finished_at, exit_code, stdout, stderr, status"
+/// Same shape as `COLUMNS` but skips the (potentially large) output blobs.
+priv const SUMMARY_COLUMNS: str = "id, job_id, job_name, started_at, finished_at, exit_code, '', '', status"
+
+pub struct Store {
+    priv db: bsqlite.Database
+}
+
+/// Open (creating if needed) the database at `path`, owner-only, and migrate it.
+pub fn Store.open(path: str) -> Store needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    // Created owner-only up front: SQLite's side files copy the main file's mode.
+    let fd = kron.config.open_private(path, .ReadCreate)?
+    std.sys.Fs.close_quiet(move fd)
+    let s = Store { db: connect(path) catch { e => fail kron.Error.from_db(e) } }
+    errdefer bsqlite.Database.close(move s.db)
+    s.db.set_busy_timeout(std.time.seconds(BUSY_TIMEOUT_SECS))
+    s.migrate()?
+    s
+}
+
+/// Opening takes locks before a busy timeout can be set, so it retries on its own.
+///
+/// `open_rw_trusted` skips the whole-file check `open_rw` makes on every open, as SQLite does: the
+/// file is the user's own, and history can hold megabytes of output.
+priv fn connect(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let deadline = std.sys.Clock.now() + BUSY_TIMEOUT_SECS.to_u64() * 1_000_000_000
+    loop {
+        match move try bsqlite.Database.open_rw_trusted(path) {
+            .Ok(db) => return move db
+            .Err(e) => if !(e is .Busy) || std.sys.Clock.now() >= deadline { fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn Store.script(mut s: Store, sql: str) needs { std.sys.Fs } fails { kron.Error } {
+    let _ = s.db.exec(sql) catch { e => fail kron.Error.from_db(e) }
+}
+
+priv fn Store.rows(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { kron.Error } {
+    s.db.query_params(sql, params) catch { e => fail kron.Error.from_db(e) }
+}
+
+priv fn Store.change(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { kron.Error } {
+    s.db.exec_params(sql, params) catch { e => fail kron.Error.from_db(e) }
+}
+
+priv fn Store.version(mut s: Store) -> u64 needs { std.sys.Fs } fails { kron.Error } {
+    let rows = s.rows("PRAGMA user_version", [])?
+    std.num.max(integer(rows, 0, 0) ?? 0, 0).to_u64()
+}
+
+priv fn Store.migrate(mut s: Store) needs { std.sys.Fs } fails { kron.Error } {
+    s.script("PRAGMA journal_mode=WAL")?
+    let applied = s.version()?
+    if applied > MIGRATIONS.len() {
+        fail kron.Error.msg("database schema v$applied is newer than this kron supports; upgrade kron")
+    }
+    while applied < MIGRATIONS.len() {
+        // Taking the write lock first and reading the version again under it lets two kron
+        // processes meet on a new database.
+        s.script("BEGIN IMMEDIATE")?
+        applied = s.version()?
+        if applied < MIGRATIONS.len() {
+            s.script(MIGRATIONS[applied])?
+            applied += 1
+            s.script("PRAGMA user_version = $applied")?
+        }
+        s.script("COMMIT")?
+    }
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn time_value(t: Option<std.time.Timestamp>) -> bsqlite.OwnedVal {
+    if t is .Some(at) { text(std.time.format_rfc3339(at)) } else { .Null }
+}
+
+priv fn code_value(code: Option<i64>) -> bsqlite.OwnedVal {
+    if code is .Some(n) { .Int(n) } else { .Null }
+}
+
+/// SQLite reads a `LIMIT` as signed.
+priv fn limit_value(n: u64) -> bsqlite.OwnedVal { .Int(std.num.min(n, std.i64.MAX.to_u64()).to_i64()) }
+
+priv fn string(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    if rows.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn integer(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    if rows.cell(row, column) is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn time_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<std.time.Timestamp> {
+    (try std.time.parse_rfc3339(string(rows, row, column))).ok()
+}
+
+priv fn runs_of(rows: bsqlite.RowSet) -> Vec<RunRecord> {
+    let out: Vec<RunRecord> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(RunRecord {
+            id: string(rows, i, 0), job_id: string(rows, i, 1), job_name: string(rows, i, 2)
+            started_at: time_at(rows, i, 3) ?? std.time.Timestamp { ns: 0 }
+            finished_at: time_at(rows, i, 4), exit_code: integer(rows, i, 5)
+            stdout: string(rows, i, 6), stderr: string(rows, i, 7)
+            status: RunStatus.from_text(string(rows, i, 8))
+        })
+    }
+    out
+}
+
+pub fn Store.insert_run(mut s: Store, run: RunRecord) needs { std.sys.Fs } fails { kron.Error } {
+    let _ = s.change("INSERT INTO runs ($COLUMNS) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+        text(run.id), text(run.job_id), text(run.job_name), text(std.time.format_rfc3339(run.started_at)),
+        time_value(run.finished_at), code_value(run.exit_code), text(run.stdout), text(run.stderr), text(run.status.text()),
+    ])?
+}
+
+pub fn Store.update_run(mut s: Store, run: RunRecord) needs { std.sys.Fs } fails { kron.Error } {
+    let changed = s.change("UPDATE runs SET finished_at = ?1, exit_code = ?2, stdout = ?3, stderr = ?4, status = ?5
+             WHERE id = ?6", [
+        time_value(run.finished_at), code_value(run.exit_code), text(run.stdout), text(run.stderr),
+        text(run.status.text()), text(run.id),
+    ])?
+    if changed == 0 { fail kron.Error.msg("run not found: ${run.id}") }
+}
+
+/// Most recent runs first, for one job (`None` = all jobs). `job` matches the job id or, for runs
+/// recorded by old versions, the job name.
+pub fn Store.runs(mut s: Store, job: Option<str>, count: u64, with_output: bool) -> Vec<RunRecord> needs { std.sys.Fs } fails { kron.Error } {
+    let columns = if with_output { COLUMNS } else { SUMMARY_COLUMNS }
+    let rows = if job is .Some(id) {
+        s.rows(
+            "SELECT $columns FROM runs WHERE job_id = ?1 OR job_name = ?1 ORDER BY started_at DESC LIMIT ?2",
+            [text(id), limit_value(count)],
+        )?
+    } else {
+        s.rows("SELECT $columns FROM runs ORDER BY started_at DESC LIMIT ?1", [limit_value(count)])?
+    }
+    runs_of(rows)
+}
+
+/// The latest run (without output) of every job id that has any.
+pub fn Store.last_run_per_job(mut s: Store) -> Vec<RunRecord> needs { std.sys.Fs } fails { kron.Error } {
+    let rows = s.rows("SELECT $SUMMARY_COLUMNS FROM runs r
+             WHERE started_at = (SELECT MAX(started_at) FROM runs WHERE job_id = r.job_id)", [])?
+    let out: Vec<RunRecord> = []
+    for run in runs_of(rows) {
+        // Two runs can share a timestamp; keep one row per job.
+        if !out.any({ seen => seen.job_id == run.job_id }) { out.push(run.clone()) }
+    }
+    out
+}
+
+pub fn Store.run_counts(mut s: Store) -> Vec<RunCount> needs { std.sys.Fs } fails { kron.Error } {
+    let rows = s.rows("SELECT job_id, COUNT(CASE WHEN status = 'success' THEN 1 END), COUNT(*)
+             FROM runs GROUP BY job_id", [])?
+    let out: Vec<RunCount> = []
+    for i in 0..rows.len() {
+        out.push(RunCount { job_id: string(rows, i, 0), successes: integer(rows, i, 1) ?? 0, total: integer(rows, i, 2) ?? 0 })
+    }
+    out
+}
+
+/// Delete runs older than `max_age_days` and beyond the newest `max_runs_per_job` per job (0
+/// disables either rule). Returns rows deleted.
+pub fn Store.prune_runs(mut s: Store, retention: kron.config.Retention) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    let deleted: i64 = 0
+    if retention.max_age_days > 0 {
+        let age_ns = std.num.min(retention.max_age_days, 36_500).to_i64() * 86_400_000_000_000
+        let cutoff = std.time.Timestamp { ns: std.sys.Clock.wall().ns - age_ns }
+        deleted += s.change("DELETE FROM runs WHERE started_at < ?1", [text(std.time.format_rfc3339(cutoff))])?
+    }
+    if retention.max_runs_per_job > 0 {
+        // Each run's rank within its job, ties counted together. The Rust kron spells this as a
+        // correlated count, which bsqlite does not take.
+        deleted += s.change("DELETE FROM runs WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id, COUNT(*) OVER (PARTITION BY job_id ORDER BY started_at DESC) AS place FROM runs
+                    ) WHERE place > ?1
+                )", [limit_value(retention.max_runs_per_job)])?
+    }
+    deleted
+}

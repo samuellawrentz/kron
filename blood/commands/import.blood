@@ -1,0 +1,126 @@
+/// `import`: convert crontab entries into kron jobs.
+namespace kron.commands.import_crontab
+
+/// Parse "1,3,5", "1-3", "all", or a mix like "1,3-5" into sorted 0-based indices.
+pub fn parse_selection(input: str, max: u64) -> Vec<u64> fails { kron.Error } {
+    let text = std.text.lower(input.trim())
+    if text == "all" || text == "a" { return [i for i in 0..max] }
+    let picked: Vec<bool> = Vec.filled(max, false)
+    for raw in text.split(",") {
+        let part = raw.trim()
+        if part.is_empty() { continue }
+        if (try part.find("-")).ok() is .Some(at) {
+            let a = selected(part[..at], max)?
+            let b = selected(part[at + 1..], max)?
+            for i in std.num.min(a, b)..=std.num.max(a, b) { picked[i] = true }
+        } else {
+            picked[selected(part, max)?] = true
+        }
+    }
+    [i for i in 0..max if picked[i]]
+}
+
+/// One 1-based entry number, as an index.
+priv fn selected(text: str, max: u64) -> u64 fails { kron.Error } {
+    let n = std.num.parse_u64(text.trim()) catch { _ => fail kron.Error.msg("invalid number: $text") }
+    if n == 0 || n > max { fail kron.Error.msg("selection out of range (1-$max): $n") }
+    n - 1
+}
+
+/// `text` as a job name: anything a name can't hold becomes `-`.
+priv fn sanitize(text: str) -> Option<str> {
+    let name = ""
+    for c in text.chars() {
+        if c < 128 && kron.config.is_name_byte(c.to_u8()) { name.push_char(c) } else { name.push("-") }
+    }
+    name = std.text.trim_matches(name, "-")
+    if name.is_empty() || name.len() > 64 { .None } else { .Some(name) }
+}
+
+/// Job name from the inline comment if there is one, else the command's basename.
+pub fn derive_name(entry: kron.crontab.Entry) -> Option<str> {
+    if entry.comment is .Some(comment) {
+        if sanitize(comment) is .Some(name) { return .Some(name) }
+    }
+    let words = entry.command.split_whitespace()
+    if words.is_empty() { return .None }
+    let file = std.path.file_name(words[0]) ?? return .None
+    if file == ".." { return .None }
+    // The stem: up to the last dot, unless that dot leads the name.
+    let stem = if (try file.rfind(".")).ok() is .Some(at) && at > 0 { file[..at].clone() } else { file.clone() }
+    sanitize(stem)
+}
+
+pub fn make_unique_name(base: str, existing: Vec<str>) -> str {
+    if !existing.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while existing.contains("$base-$n") { n += 1 }
+    "$base-$n"
+}
+
+/// One line of standard input, without waiting for its end.
+priv fn read_line() -> str needs { std.sys.Stdio } fails { kron.Error } {
+    let input = std.bytes.Bytes.new()
+    try {
+        while input.view_of().find_byte(0, input.len(), '\n') == input.len() && std.sys.Stdio.read_in(mut input)? > 0 {}
+    } catch {
+        e => fail kron.Error.from_io(e).context("failed to read selection")
+    }
+    let end = input.view_of().find_byte(0, input.len(), '\n')
+    input.to_str_range(0, end) catch {
+        std.Malformed { .. } => fail kron.Error.msg("stream did not contain valid UTF-8").context("failed to read selection")
+    }
+}
+
+pub fn execute(paths: kron.config.Paths, all: bool)
+    needs { std.Log, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kron.Error } {
+    let raw = kron.crontab.read_system() catch { e => fail e.context("failed to read system crontab") }
+    if raw.is_empty() {
+        kron.say("No crontab found for current user.\n")?
+        return
+    }
+    let entries = kron.crontab.parse(raw)
+    if entries.is_empty() {
+        kron.say("No importable entries found in crontab.\n(Comments, environment variables, and @reboot entries are skipped.)\n")?
+        return
+    }
+
+    let table = "Found ${entries.len()} crontab entries:\n\n"
+    let widths: Vec<u64> = [4, 20]
+    table.push_row(["  #", "Schedule", "Command"], widths)
+    for i in 0..entries.len() {
+        let e: view kron.crontab.Entry = entries[i]
+        let comment = if e.comment is .Some(text) { "  # $text" } else { "" }
+        table.push_row(["  ${i + 1}", e.schedule.clone(), "${kron.shorten(e.command, 50)}$comment"], widths)
+    }
+    kron.say("$table\n")?
+
+    let selection: Vec<u64> = if all { [i for i in 0..entries.len()] } else {
+        kron.say("Select entries to import (e.g. 1,3-5 or 'all'): ")?
+        let input = read_line()?
+        if input.trim().is_empty() {
+            kron.say("No selection made. Aborting import.\n")?
+            return
+        }
+        parse_selection(input, entries.len())?
+    }
+
+    let names: Vec<str> = []
+    let existing: Vec<kron.config.Job> = kron.config.load_all_jobs(paths) ?? []
+    for job in existing { if job.name is .Some(name) { names.push(name.clone()) } }
+    for i in selection {
+        let entry: view kron.crontab.Entry = entries[i]
+        let name: Option<str> = .None
+        if derive_name(entry) is .Some(base) {
+            let unique = make_unique_name(base, names)
+            names.push(unique.clone())
+            name = .Some(unique)
+        }
+        let job = kron.config.Job {
+            id: kron.config.short_id()?, name, command: entry.command.clone(), schedule: entry.schedule.clone()
+        }
+        let path = kron.config.save_job(paths, job) catch { e => fail e.context("failed to save job for: ${entry.command}") }
+        kron.say("  Imported: ${job.label()} (${entry.schedule}) -> $path\n")?
+    }
+    kron.say("\nImported ${selection.len()} job(s). Run 'kron list' to see them.\n")?
+}

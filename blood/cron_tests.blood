@@ -1,0 +1,88 @@
+namespace kron.cron
+
+priv fn refusal(text: str) -> str {
+    match try parse(text) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "cron expressions and aliases are accepted" {
+    for text in ["0 2 * * *", "*/5 9-17 1,15 jan-mar mon-fri", "@hourly", "@daily", "@weekly", "@monthly", "@yearly"] {
+        assert refusal(text) == "accepted"
+    }
+}
+
+test "schedules the Rust kron made from English still parse" {
+    assert parse("0 2 */1 * ?")? == parse("0 2 */1 * *")?
+    assert parse("0 9 ? * MON-FRI")? == parse("0 9 * * MON-FRI")?
+}
+
+/// Which of the 60 days from 2028-02-01 (a Tuesday; a leap year) each schedule fires on at midnight,
+/// as computed by croner 2.2.0, the Rust kron's cron library.
+priv const CRONER_DAYS: [(str, str); 30] = [
+    ("0 0 */2 * 1", "101010101010111010101010101111010111010101010101110101010101"),
+    ("0 0 */31 * 1-5", "111100111110011111001111100111110011111001111100111110011111"),
+    ("0 0 */10 * */3", "110011001011100100111010011001001100100110010011011001100101"),
+    ("0 0 1-31/2 * mon", "101010101010111010101010101111010111010101010101110101010101"),
+    ("0 0 13 * 5", "000100000010100001000000100000010000001001000100000010000001"),
+    ("0 0 * * 1-5", "111100111110011111001111100111110011111001111100111110011111"),
+    ("0 0 */3 * *", "100100100100100100100100100101001001001001001001001001001001"),
+    ("0 0 30 2 */2", "101011010101101010110101011010000000000000000000000000000000"),
+    ("0 0 31 4 fri", "000000000000000000000000000000000000000000000000000000000000"),
+    ("0 0 L * *", "000000000000000000000000000010000000000000000000000000000001"),
+    ("0 0 15,L * *", "000000000000001000000000000010000000000000010000000000000001"),
+    ("0 0 L * 1", "000000100000010000001000000110000010000001000000100000010001"),
+    ("0 0 1W * *", "100000000000000000000000000001000000000000000000000000000001"),
+    ("0 0 5W,20W * *", "000100000000000000001000000000000010000000000000100000000000"),
+    ("0 0 31W * *", "000000000000000000000000000000000000000000000000000000000001"),
+    ("0 0 15W 3 *", "000000000000000000000000000000000000000000010000000000000000"),
+    ("0 0 * * 1#2", "000000000000010000000000000000000000000001000000000000000000"),
+    ("0 0 * * FRI#1,FRI#3", "000100000000000001000000000000010000000000000100000000000000"),
+    ("0 0 * * 5L", "000000000000000000000000100000000000000000000000000000000001"),
+    ("0 0 * * mon-wed#5", "000000000000000000000000000010000000000000000000000000000100"),
+    ("0 0 10 * 2#4", "000000000100000000000100000000000000001000000000000000001000"),
+    ("0 0 * * sunL", "000000000000000000000000001000000000000000000000000000100000"),
+    ("0 0 * * fri-sun", "000111000011100001110000111000011100001110000111000011100001"),
+    ("0 0 * * 1/2", "010101101010110101011010101101010110101011010101101010110101"),
+    ("0 0 * * 7", "000001000000100000010000001000000100000010000001000000100000"),
+    ("0 0 * * sun", "000001000000100000010000001000000100000010000001000000100000"),
+    ("0 0 */1 * ?", "111111111111111111111111111111111111111111111111111111111111"),
+    ("0 0 ? feb MON-FRI", "111100111110011111001111100110000000000000000000000000000000"),
+    ("@monthly", "100000000000000000000000000001000000000000000000000000000000"),
+    ("@weekly", "000001000000100000010000001000000100000010000001000000100000"),
+]
+
+test "schedules fire on the days croner fires them" {
+    let first = std.time.parse_rfc3339("2028-02-01T00:00:00Z")?
+    for row in CRONER_DAYS {
+        let cron = parse(row.0)?
+        let days = ""
+        for i in 0..60i64 {
+            let at = std.time.utc(std.time.Timestamp { ns: first.ns + i * 86_400_000_000_000 })
+            days.push(if cron.matches(at) { "1" } else { "0" })
+        }
+        assert "${row.0}: $days" == "${row.0}: ${row.1}"
+    }
+}
+
+test "minute, hour and month still apply to every kind of day" {
+    let cron = parse("30 4 L 2 *")?
+    assert cron.matches(std.time.utc(std.time.parse_rfc3339("2028-02-29T04:30:59Z")?))
+    assert !cron.matches(std.time.utc(std.time.parse_rfc3339("2028-02-29T04:31:00Z")?))
+    assert !cron.matches(std.time.utc(std.time.parse_rfc3339("2028-02-29T05:30:00Z")?))
+    assert !cron.matches(std.time.utc(std.time.parse_rfc3339("2028-03-31T04:30:00Z")?))
+}
+
+test "anything else is refused with a reason" {
+    assert refusal("60 2 * * *") == "invalid schedule '60 2 * * *': minute is out of range"
+    assert refusal("*/0 * * * *") == "invalid schedule '*/0 * * * *': minute step must be 1 or more"
+    assert refusal("0 0 30 2 *").contains("never occurs")
+    assert refusal("@reboot").contains("unknown alias")
+    assert refusal("0 0 32W * *").contains("day of month is out of range")
+    assert refusal("0 0 * * 1#6").contains("day of week is out of range")
+    for text in ["0 0 LW * *", "0 0 xW * *", "0 L * * *", "0 0 * * L", "0 0 * * #2"] { assert refusal(text) != "accepted" }
+    for text in ["", "every day at 2am", "every hour", "99 99 99 99 99", "0 25 * * *", "* * * * * *"] {
+        assert refusal(text).starts_with("invalid schedule '$text': ")
+    }
+}

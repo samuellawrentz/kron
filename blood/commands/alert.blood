@@ -1,0 +1,63 @@
+/// `alert`: manage notification providers.
+namespace kron.commands.alert
+
+pub fn execute(paths: kron.config.Paths, command: kron.cli.AlertCommand)
+    needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let providers = kron.config.load_alerts(paths)?
+    match command {
+        .AddTelegram { token, chat_id } => add(paths, move providers, .Telegram { token: token.clone(), chat_id: chat_id.clone() })?
+        .AddSlack(webhook_url) => add(paths, move providers, .Slack(webhook_url.clone()))?
+        .AddWebhook(url) => add(paths, move providers, .Webhook(url.clone()))?
+        .Remove(index) => {
+            // Index 0 wraps to a position no provider has.
+            let removed = providers.remove(index.wrapping_sub(1)) catch {
+                _ => fail kron.Error.msg("invalid provider index $index. Use 'kron alert list' to see providers.")
+            }
+            kron.config.save_alerts(paths, providers)?
+            kron.say("Removed ${removed.kind()} alert provider\n")?
+        }
+        .List | .Test if providers.is_empty() =>
+            kron.say("No alert providers configured. Use 'kron alert add-telegram', 'add-slack' or 'add-webhook'.\n")?
+        .List => list(providers)?
+        .Test => test_all(providers)?
+    }
+}
+
+priv fn add(paths: kron.config.Paths, move providers: Vec<kron.config.AlertProvider>, move provider: kron.config.AlertProvider)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    let kind = provider.kind()
+    providers.push(move provider)
+    kron.config.save_alerts(paths, providers)?
+    kron.say("Added $kind alert provider\n")?
+    if !kron.notify.has_curl() { std.sys.Stdio.eprintln("warning: ${kron.notify.NO_CURL}") }
+}
+
+priv fn list(providers: [kron.config.AlertProvider]) needs { std.sys.Stdio } fails { kron.Error } {
+    let out = "Configured alert providers:\n\n"
+    for i in 0..providers.len() {
+        // Never print the bot token; truncate webhook secrets.
+        let detail = match providers[i] {
+            .Telegram { chat_id, .. } => "chat_id: $chat_id"
+            .Slack(webhook_url) => "webhook: ${kron.shorten(webhook_url, 30).replace("…", "...")}"
+            .Webhook(url) => url.clone()
+        }
+        out.push("  ${i + 1}. ${providers[i].kind()} ($detail)\n")
+    }
+    kron.say(out)?
+}
+
+priv fn test_all(providers: [kron.config.AlertProvider])
+    needs { std.Log, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    kron.say("Sending test notification to ${providers.len()} provider(s)...\n")?
+    for i in 0..providers.len() {
+        let alert = kron.notify.Alert {
+            provider: providers[i].clone(), subject: "kron test alert", body: "This is a test notification from kron."
+
+        }
+        let result = match try kron.notify.send(alert) {
+            .Ok(_) => "sent successfully"
+            .Err(e) => "failed: ${e.message}"
+        }
+        kron.say("  ${providers[i].kind()}: $result\n")?
+    }
+}

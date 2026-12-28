@@ -1,0 +1,10 @@
+namespace kron
+
+test "context goes in front" {
+    assert Error.msg("no such file").context("failed to start job").message == "failed to start job: no such file"
+}
+
+test "text is shortened by characters, not bytes" {
+    assert shorten("héllo", 5) == "héllo"
+    assert shorten("héllo", 2) == "hé…"
+}

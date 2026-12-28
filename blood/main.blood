@@ -1,0 +1,61 @@
+/// kron: cron, but it actually tells you what happened.
+namespace kron
+
+/// The level `RUST_LOG` or `-v` asks for. Events go to stderr.
+priv fn log_filter(verbose: u64) -> log.Filter.Spec needs { std.sys.Env } {
+    if std.sys.Env.var("RUST_LOG") is .Some(spec) { return log.Filter.Spec.parse(spec) }
+    log.Filter.Spec.level(match verbose {
+        0 => .Warn
+        1 => .Info
+        2 => .Debug
+        _ => .Trace
+    })
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.sys.Threads,
+    } {
+    cli.run_as<kron.cli.Args>("kron", "kron 0.6.2") { args =>
+        // `std.cli` has no "one or more" positional.
+        if args.command is .Add(add) && add.command.is_empty() {
+            return cli.report(cli.refuse("error: a command to run is required\n\nUsage: kron add [OPTIONS] <SCHEDULE> <COMMAND>..."))
+        }
+        provide {
+            kron.native.Libc, std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Trace })
+            log.Filter.By(log_filter(args.verbose))
+        } {
+            try {
+                dispatch(args.command)?
+                0
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("Error: ${e.message}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn dispatch(command: kron.cli.Command)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.sys.Threads, kron.native.Libc,
+    } fails { Error } {
+    let paths = kron.config.Paths.from_env()?
+    match command {
+        .Add(args) => kron.commands.jobs.add(paths, args)?
+        .Edit(args) => kron.commands.jobs.edit(paths, args)?
+        .Remove(job) => kron.commands.jobs.remove(paths, job)?
+        .Run(job) => kron.commands.jobs.run(paths, job)?
+        .List => kron.commands.view.list(paths)?
+        .Status => kron.commands.view.status(paths)?
+        .History { job, count } => kron.commands.view.history(paths, job, count)?
+        .Logs { job, run } => kron.commands.view.logs(paths, job, run)?
+        .Import(all) => kron.commands.import_crontab.execute(paths, all)?
+        .Alert(sub) => kron.commands.alert.execute(paths, sub)?
+        .Daemon(sub) => kron.commands.daemon.execute(paths, sub)?
+    }
+}

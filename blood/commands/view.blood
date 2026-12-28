@@ -1,0 +1,146 @@
+/// Read-only views: `list`, `status`, `history`, `logs`.
+namespace kron.commands.view
+
+priv fn open_store(paths: kron.config.Paths) -> kron.store.Store needs { std.sys.Clock, std.sys.Fs } fails { kron.Error } {
+    kron.store.Store.open(paths.db()) catch { e => fail e.context("failed to open database") }
+}
+
+priv fn local_time(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    std.time.format_civil(kron.scheduler.local(t), "%Y-%m-%d %H:%M:%S")
+}
+
+priv fn exit_text(code: Option<i64>) -> str { if code is .Some(n) { "$n" } else { "-" } }
+
+priv fn seconds_taken(run: kron.store.RunRecord) -> Option<i64> {
+    if run.finished_at is .Some(end) { .Some((end.ns - run.started_at.ns) / 1_000_000_000) } else { .None }
+}
+
+priv fn duration_text(run: kron.store.RunRecord) -> str {
+    match seconds_taken(run) {
+        .None => "running"
+        .Some(0) => "<1s"
+        .Some(n) => "${n}s"
+    }
+}
+
+/// Rows of cells as aligned columns, under a header.
+priv fn table(rows: Vec<Vec<str>>) -> str {
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows { out.push_row(row, widths) }
+    out
+}
+
+/// A job's id and display name. Falls back to the raw query so history of removed jobs (e.g.
+/// finished `--once` jobs) stays reachable.
+priv fn resolve(paths: kron.config.Paths, query: str) -> (str, str) needs { std.Log, std.sys.Fs } fails { kron.Error } {
+    if kron.config.find_job(paths, query)? is .Some(job) { return (job.id.clone(), job.label()) }
+    (query.clone(), query.clone())
+}
+
+pub fn list(paths: kron.config.Paths) needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    let jobs = kron.config.load_all_jobs(paths)?
+    if jobs.is_empty() {
+        kron.say("No jobs configured. Use 'kron add' to create one.\n")?
+        return
+    }
+    let store = open_store(paths)?
+    defer store.close()
+    let counts = store.run_counts()?
+    let rows: Vec<Vec<str>> = [["ID", "NAME", "ENABLED", "RUNS", "SCHEDULE", "COMMAND"]]
+    for job in jobs {
+        let runs = "0/0"
+        for c in counts { if c.job_id == job.id { runs = "${c.successes}/${c.total}" } }
+        let enabled = if job.once { "once" } else if job.enabled { "yes" } else { "no" }
+        rows.push([job.id.clone(), job.name.clone() ?? "-", enabled, runs, job.schedule.clone(), job.command.clone()])
+    }
+    kron.say(table(rows))?
+}
+
+pub fn status(paths: kron.config.Paths) needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    let jobs = kron.config.load_all_jobs(paths)?
+    if jobs.is_empty() {
+        kron.say("No jobs configured.\n")?
+        return
+    }
+    let store = open_store(paths)?
+    defer store.close()
+    let last_runs = store.last_run_per_job()?
+    let rows: Vec<Vec<str>> = [["ID", "NAME", "STATUS", "EXIT CODE", "LAST RUN"]]
+    for job in jobs {
+        let name = job.name.clone() ?? "-"
+        match last_runs.find_index({ run => run.job_id == job.id }) {
+            .Some(i) => rows.push(status_row(job.id, name, last_runs[i]))
+            .None => rows.push([job.id.clone(), name, "never", "-", "no runs yet"])
+        }
+    }
+    // The rest belong to removed jobs (e.g. finished --once jobs).
+    for run in last_runs {
+        if !jobs.any({ job => job.id == run.job_id }) { rows.push(status_row(run.job_id, run.display_name(), run)) }
+    }
+    kron.say(table(rows))?
+}
+
+priv fn status_row(id: str, name: str, run: kron.store.RunRecord) -> Vec<str> needs { std.sys.Clock } {
+    [id.clone(), name.clone(), run.status.text(), exit_text(run.exit_code), "${local_time(run.started_at)} (${duration_text(run)})"]
+}
+
+pub fn history(paths: kron.config.Paths, query: Option<str>, count: u64)
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    let store = open_store(paths)?
+    defer store.close()
+    let title = "Run history (all jobs, most recent first):"
+    let nothing = "No runs recorded yet."
+    let job_id: Option<str> = .None
+    if query is .Some(text) {
+        let (id, name) = resolve(paths, text)?
+        title = "Run history for '$name' (most recent first):"
+        nothing = "No runs recorded for '$name'."
+        job_id = .Some(id)
+    }
+    let is_all = job_id is .None
+    let runs = store.runs(job_id, count, false)?
+    if runs.is_empty() {
+        kron.say("$nothing\n")?
+        return
+    }
+    let rows: Vec<Vec<str>> = [if is_all { ["#", "JOB", "STATUS", "EXIT CODE", "DURATION", "STARTED"] } else { ["#", "STATUS", "EXIT CODE", "DURATION", "STARTED"] }]
+    for i in 0..runs.len() {
+        let run: view kron.store.RunRecord = runs[i]
+        let row: Vec<str> = ["${i + 1}"]
+        if is_all { row.push(kron.shorten(run.display_name(), 20)) }
+        row.append_move([run.status.text(), exit_text(run.exit_code), duration_text(run), local_time(run.started_at)])
+        rows.push(row)
+    }
+    kron.say("$title\n\n${table(rows)}")?
+}
+
+pub fn logs(paths: kron.config.Paths, query: Option<str>, number: u64)
+    needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    if number == 0 { fail kron.Error.msg("run number must be >= 1") }
+    let store = open_store(paths)?
+    defer store.close()
+    let run = if query is .Some(text) {
+        let (id, name) = resolve(paths, text)?
+        let runs = store.runs(.Some(id), number, true)?
+        if runs.is_empty() { fail kron.Error.msg("no runs recorded for '$name'") }
+        runs.get_cloned(number - 1) ?? fail kron.Error.msg("run #$number not found for '$name'")
+    } else {
+        store.runs(.None, number, true)?.get_cloned(number - 1) ?? fail kron.Error.msg("no runs recorded yet")
+    }
+
+    let out = "=== Job: ${run.display_name()} | Run #$number | ${local_time(run.started_at)} ===\n"
+    out.push("Status: ${run.status.text()} | Exit code: ${exit_text(run.exit_code)}\n")
+    if seconds_taken(run) is .Some(n) { out.push("Duration: ${n}s\n") }
+    out.push("\n")
+    push_stream(mut out, "stdout", run.stdout)
+    push_stream(mut out, "stderr", run.stderr)
+    if run.stdout.is_empty() && run.stderr.is_empty() { out.push("(no output)\n") }
+    kron.say(out)?
+}
+
+priv fn push_stream(mut out: str, label: str, text: str) {
+    if text.is_empty() { return }
+    out.push("--- $label ---\n$text")
+    if !text.ends_with("\n") { out.push("\n") }
+}

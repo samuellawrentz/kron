@@ -26,7 +26,7 @@ A modern cron replacement written in Rust. CLI-first, single binary. Cron but it
 ## Key Commands
 
 ```
-kron add "every day at 2am" ./backup.sh
+kron add "0 2 * * *" ./backup.sh
 kron list
 kron status
 kron history <job>

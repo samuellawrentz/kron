@@ -1,0 +1,29 @@
+namespace kron.notify
+
+priv fn to(move provider: kron.config.AlertProvider) -> (str, str) {
+    message(Alert { provider, subject: "s<1>", body: "line \"q\"" }, std.time.Timestamp { ns: 1_500_000_000 })
+}
+
+test "each provider gets its own payload, with Slack markup escaped" {
+    assert to(kron.config.AlertProvider.Telegram { token: "T", chat_id: "9" })
+        == ("https://api.telegram.org/botT/sendMessage", r#"{"chat_id":"9","text":"s<1>\nline \"q\""}"#)
+    assert to(kron.config.AlertProvider.Slack("u")) == ("u", r#"{"text":"*s&lt;1&gt;*\nline \"q\""}"#)
+    assert to(kron.config.AlertProvider.Webhook("u")).1
+        == r#"{"subject":"s<1>","body":"line \"q\"","timestamp":"1970-01-01T00:00:01.5Z"}"#
+}
+
+test "an HTTPS request may only be redirected to HTTPS" {
+    assert curl_config("https://example.com/hook", "{}")?.contains("proto-redir = \"=https\"\n")
+    assert curl_config("HTTPS://example.com/hook", "{}")?.contains("proto-redir = \"=https\"\n")
+    assert curl_config("http://127.0.0.1/hook", "{}")?.contains("proto-redir = \"=http,https\"\n")
+}
+
+test "URLs and bodies can't add curl options" {
+    let config = curl_config("https://example.com/a\"\\", r#"{"text":"a\nb"}"#)?
+    assert config.contains(r#"url = "https://example.com/a\"\\""#)
+    assert config.contains(r#"data-raw = "{\"text\":\"a\\nb\"}""#)
+    assert !config.contains("insecure")
+    for url in ["", "example.com", "ftp://example.com", "file:///etc/passwd", "https://a\ninsecure"] {
+        assert (try curl_config(url, "{}")).is_err()
+    }
+}

@@ -1,0 +1,21 @@
+/// systemd's `sd_notify` protocol. `std.sys` has no Unix datagram sockets, so this calls C.
+namespace kron.native
+
+pub shareable extern service Libc {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn sendto(fd: i32, message: [u8], flags: i32, @ptr address: [u8], address_len: u32) -> i64 fails { std.os.Errno } = "sendto"
+}
+
+/// Sends `state` to the service manager's socket at `path`.
+pub fn sd_notify(path: str, state: str) needs { Libc, std.sys.Fs } fails { std.os.Errno } {
+    // `sockaddr_un` on Linux: the family, then a path of at most 107 bytes and its NUL.
+    if path.is_empty() || path.len() > 107 { fail std.os.Errno { code: std.os.EINVAL } }
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(std.os.AF_UNIX.to_u16())
+    address.push_str(path)
+    address.push_byte(0)
+    let raw = Libc.socket(std.os.AF_UNIX, std.os.SOCK_DGRAM, 0)?
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = Libc.sendto(raw, state, 0, address.view_of(), address.len().to_u32())?
+}

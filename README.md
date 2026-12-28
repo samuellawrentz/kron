@@ -37,10 +37,10 @@ curl -sSf https://raw.githubusercontent.com/samuellawrentz/kron/main/install.sh 
 ### Step 2 — Add a job
 
 ```bash
-kron add --name backup "every day at 2am" ./backup.sh
+kron add --name backup "0 2 * * *" ./backup.sh
 ```
 
-- Write the schedule in English or in cron syntax.
+- Write the schedule in cron syntax, or use `@hourly`, `@daily`, `@weekly`, `@monthly` or `@yearly`.
 - kron gives each job an 8-character ID. You can use the ID or the name.
 - kron rejects a cron expression that is not correct. Example: `60 2 * * *`.
 
@@ -141,7 +141,7 @@ connection refused
 | Output | Lost, unless you redirect it | Recorded for each run |
 | History | None | Exit code and duration for each run |
 | Failures | You must configure email | Telegram, Slack or webhook |
-| Schedule | `0 2 * * *` | `"every day at 2am"` or cron |
+| Schedule | `0 2 * * *` | The same, checked when you add the job |
 | Overlap | Jobs can pile up | kron skips a run if the last run continues |
 | Timeout | None | One timeout for each job |
 | Environment | Almost empty | Your `PATH` and login shell |

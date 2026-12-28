@@ -1,0 +1,153 @@
+/// `add`, `edit`, `remove`, `run`.
+namespace kron.commands.jobs
+
+/// POSIX single-quote an argument unless it is plainly safe.
+pub fn shell_quote(arg: str) -> str {
+    let is_safe = !arg.is_empty()
+    for c in arg.chars() { is_safe = is_safe && (std.text.is_alphanumeric(c) || is_safe_mark(c)) }
+    if is_safe { arg.clone() } else { "'${arg.replace("'", "'\\''")}'" }
+}
+
+priv fn is_safe_mark(c: std.text.Char) -> bool {
+    match c {
+        '-' | '_' | '=' | '/' | '.' | ':' | ',' | '@' | '+' | '%' => true
+        _ => false
+    }
+}
+
+/// The environment a new job keeps. `PATH` is always snapshot so jobs find the same binaries as at
+/// creation time.
+priv fn snapshot_env(everything: bool) -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if everything || name == "PATH" { env.insert(name, std.text.from_utf8_lossy(e.value)) }
+    }
+    env
+}
+
+pub fn add(paths: kron.config.Paths, args: kron.cli.AddArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { kron.Error } {
+    let _ = kron.cron.parse(args.schedule)?
+    if args.name is .Some(name) { kron.config.validate_job_name(name)? }
+    // A single argument is already a shell command; several are quoted and joined.
+    let command = if args.command.len() == 1 {
+        args.command[0].clone()
+    } else {
+        std.text.join([shell_quote(a) for a in args.command], " ")
+    }
+    let job = kron.config.Job {
+        id: kron.config.short_id()?, name: args.name.clone(), command, schedule: args.schedule.clone()
+        working_dir: args.working_dir.clone(), env: .Some(snapshot_env(args.capture_env)), once: args.once
+    }
+    let path = kron.config.save_job(paths, job)?
+
+    let out = "Added job ${job.id}\n"
+    if job.name is .Some(name) { out.push("  Name: $name\n") }
+    out.push("  Config: $path\n  Schedule: ${job.schedule}\n  Command: ${job.command}\n")
+    if job.once { out.push("  Once: yes (will auto-remove after running)\n") }
+    kron.say(out)?
+    kron.commands.daemon.notify_daemon(paths)?
+}
+
+priv fn or_none(value: Option<str>) -> str { if value is .Some(v) { v.clone() } else { "(none)" } }
+
+/// `--on` or `--off`, if either was given.
+priv fn toggle(on: bool, off: bool) -> Option<bool> {
+    if on { .Some(true) } else if off { .Some(false) } else { .None }
+}
+
+pub fn edit(paths: kron.config.Paths, args: kron.cli.EditArgs)
+    needs { std.Log, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let wants_enabled = toggle(args.enable, args.disable)
+    let wants_once = toggle(args.once, args.no_once)
+    if args.schedule is .None && args.command is .None && args.name is .None && args.timeout is .None
+        && args.working_dir is .None && wants_enabled is .None && wants_once is .None {
+        fail kron.Error.msg("nothing to edit — provide at least one flag (--schedule, --command, --name, --timeout, --working-dir, --enable, --disable, --once, --no-once)")
+    }
+    let job = kron.config.require_job(paths, args.job)?
+    let changes: Vec<str> = []
+
+    if args.schedule is .Some(text) {
+        let _ = kron.cron.parse(text)?
+        changes.push("schedule: \"${job.schedule}\" -> \"$text\"")
+        job.schedule = text.clone()
+    }
+    if args.command is .Some(command) {
+        changes.push("command: \"${job.command}\" -> \"$command\"")
+        job.command = command.clone()
+    }
+    if args.name is .Some(name) {
+        kron.config.validate_job_name(name)?
+        for other in kron.config.load_all_jobs(paths)? {
+            if other.id != job.id && (other.name is .Some(taken) && taken == name) {
+                fail kron.Error.msg("a job named '$name' already exists (${other.id})")
+            }
+        }
+        changes.push("name: \"${or_none(job.name)}\" -> \"$name\"")
+        job.name = .Some(name.clone())
+    }
+    if args.timeout is .Some(text) {
+        let limit: Option<str> = if text == "none" || text == "off" || text.is_empty() {
+            .None
+        } else if kron.config.parse_duration(text) is .Some(_) {
+            .Some(text.clone())
+        } else {
+            fail kron.Error.msg("invalid timeout '$text' — use e.g. \"30s\", \"5m\", \"1h\"")
+        }
+        changes.push("timeout: \"${or_none(job.timeout)}\" -> \"${or_none(limit)}\"")
+        job.timeout = limit
+    }
+    if args.working_dir is .Some(dir) {
+        changes.push("working_dir: \"${or_none(job.working_dir)}\" -> \"$dir\"")
+        job.working_dir = .Some(dir.clone())
+    }
+    if wants_enabled is .Some(enabled) && enabled != job.enabled {
+        changes.push("enabled: ${job.enabled} -> $enabled")
+        job.enabled = enabled
+    }
+    if wants_once is .Some(once) && once != job.once {
+        changes.push("once: ${job.once} -> $once")
+        job.once = once
+    }
+
+    if changes.is_empty() {
+        kron.say("No changes — job already has the requested values.\n")?
+        return
+    }
+    let _ = kron.config.save_job(paths, job)?
+    let out = "Updated job '${job.label()}' (${job.id}):\n"
+    for change in changes { out.push("  $change\n") }
+    kron.say(out)?
+    kron.commands.daemon.notify_daemon(paths)?
+}
+
+pub fn remove(paths: kron.config.Paths, query: str)
+    needs { std.Log, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let job = kron.config.require_job(paths, query)?
+    kron.config.delete_job(paths, job.id)?
+    kron.say(if job.name is .Some(name) { "Removed job '${job.id}' ($name)\n" } else { "Removed job '${job.id}'\n" })?
+    kron.commands.daemon.notify_daemon(paths)?
+}
+
+/// Run a job now and record it. Exits non-zero only if the job could not be started or timed out; a
+/// job that ran and failed is reported, not an error.
+pub fn run(paths: kron.config.Paths, query: str)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    } fails { kron.Error } {
+    let job = kron.config.require_job(paths, query)?
+    kron.say("Running '${job.label()}': ${job.command}\n")?
+    let store = kron.store.Store.open(paths.db())?
+    defer store.close()
+    let run = kron.runner.start_record(job)?
+    kron.runner.log_store_failure("failed to record run start", try store.insert_run(run))
+    let outcome = kron.runner.execute(kron.runner.prepare(paths, job), { _ => () })
+    kron.runner.finish_record(mut run, outcome)
+    kron.runner.log_store_failure("failed to record run result", try store.update_run(run))
+    if outcome.error is .Some(e) { fail e.clone() }
+    let code = if run.exit_code is .Some(n) { "$n" } else { "unknown" }
+    let headline = if run.status is .Success { "Completed successfully (exit code $code)" } else { "Failed (exit code $code)" }
+    kron.say("$headline\n${run.stdout}")?
+    std.sys.Stdio.write_err_bytes(run.stderr) ?? ()
+}

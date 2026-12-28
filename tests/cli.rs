@@ -1,7 +1,8 @@
 //! Black-box tests: drive the real `kron` binary in an isolated `$HOME`.
 //!
 //! These pin user-visible behaviour (output, exit codes, files on disk) so the
-//! internals can be refactored freely.
+//! internals can be refactored freely. Set `KRON_BIN` to an absolute path to run them
+//! against another build, e.g. the Blood port in `blood/`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -26,7 +27,8 @@ impl Kron {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kron"));
+        let bin = std::env::var_os("KRON_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_kron").into());
+        let mut cmd = Command::new(bin);
         cmd.args(args)
             .env("HOME", self.home.path())
             .env_remove("XDG_CONFIG_HOME")
@@ -200,10 +202,11 @@ fn add_writes_toml_and_script_files() {
 }
 
 #[test]
-fn add_human_readable_schedule() {
+fn add_accepts_cron_and_aliases() {
     let k = Kron::new();
-    let out = k.ok(&["add", "every day at 2am", "echo hi"]);
-    assert!(out.contains("(from \"every day at 2am\")"), "{out}");
+    let out = k.ok(&["add", "@daily", "echo hi"]);
+    assert!(out.contains("Schedule: @daily"), "{out}");
+    let out = k.ok(&["add", "0 2 * * *", "echo hi"]);
     let sched = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Schedule: "))
@@ -213,6 +216,45 @@ fn add_human_readable_schedule() {
     assert_eq!(fields[1], "2");
 }
 
+/// Schedules an existing job file may hold: what the Rust kron wrote for English input, and
+/// croner's extensions.
+#[test]
+fn add_accepts_legacy_schedules() {
+    let k = Kron::new();
+    for schedule in [
+        "0 2 */1 * ?",
+        "0 0 L * *",
+        "0 0 15W * *",
+        "0 0 * * 1#2",
+        "0 0 * * 5L",
+        "0 0 * * fri-sun",
+        "0 0 */2 * 1",
+    ] {
+        let out = k.ok(&["add", schedule, "echo"]);
+        assert!(out.contains(&format!("Schedule: {schedule}")), "{out}");
+    }
+}
+
+/// Absolute XDG directories are enough on their own (macOS does not use them).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn xdg_directories_work_without_home() {
+    let k = Kron::new();
+    let run = |args: &[&str]| {
+        k.cmd(args)
+            .env_remove("HOME")
+            .env("XDG_CONFIG_HOME", k.home.path().join("cfg"))
+            .env("XDG_DATA_HOME", k.home.path().join("data"))
+            .output()
+            .unwrap()
+    };
+    let out = run(&["add", "0 2 * * *", "-n", "x", "echo hi"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&run(&["run", "x"])).contains("Completed successfully"));
+    assert!(k.home.path().join("cfg/kron/jobs").is_dir());
+    assert!(k.home.path().join("data/kron/kron.db").is_file());
+}
+
 #[test]
 fn add_rejects_invalid_schedule_and_name() {
     let k = Kron::new();
@@ -220,8 +262,7 @@ fn add_rejects_invalid_schedule_and_name() {
         k.fail(&["add", "not a schedule", "echo"])
             .contains("invalid schedule")
     );
-    // A typo'd cron expression must be rejected, not reinterpreted as English
-    // (english-to-cron turns "60 2 * * *" into "every minute").
+    // A typo'd cron expression must be rejected, never reinterpreted.
     assert!(
         k.fail(&["add", "60 2 * * *", "echo"])
             .contains("invalid schedule")
@@ -467,7 +508,7 @@ fn edit_updates_fields() {
         "edit",
         "job",
         "--schedule",
-        "every hour",
+        "0 * * * *",
         "--command",
         "echo two",
         "--name",
@@ -856,6 +897,10 @@ fn daemon_runs_jobs_alerts_and_shuts_down() {
     let fail_id = k.add(&["* * * * *", "-n", "boom", "echo kaboom >&2; exit 7"]);
     k.append_to_job(&fail_id, "\n[job.alert]\non_failure = true\n");
     k.add(&["* * * * *", "-n", "oneshot", "--once", "echo once"]);
+    // Legacy schedules that are due every day: either day field is enough when both are
+    // restricted, even if one starts with `*`, and croner's `L` is accepted.
+    k.add(&["* * */31 * 0-6", "-n", "either-day", "echo either"]);
+    k.add(&["* * L * 0-6", "-n", "last-day", "echo last"]);
     let off_id = k.add(&["* * * * *", "-n", "off", "echo off"]);
     k.ok(&["edit", &off_id, "--disable"]);
     let silent_id = k.add(&["0 0 1 1 *", "-n", "silent", "echo never"]);
@@ -885,7 +930,7 @@ fn daemon_runs_jobs_alerts_and_shuts_down() {
     // Within ~2 minutes every-minute jobs must have run.
     let ran = wait_until(Duration::from_secs(130), || {
         let h = k.ok(&["history", "-n", "50"]);
-        ["tick", "boom", "oneshot", "late"]
+        ["tick", "boom", "oneshot", "late", "either-day", "last-day"]
             .iter()
             .all(|j| h.contains(j))
     });

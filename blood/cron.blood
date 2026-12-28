@@ -1,0 +1,148 @@
+/// Cron schedules: five fields, or `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`,
+/// `@yearly` and `@annually`.
+///
+/// `pkg/schedule` reads every plain field. This file only adds what the `croner` crate behind the
+/// Rust kron does differently, because existing job files depend on it:
+/// - when both day fields are restricted, a day that fits *either* fires (`pkg/schedule` wants both
+///   if one starts with `*`, as in `*/2`);
+/// - `L` (last day), `15W` (nearest weekday), `fri#2` (second Friday) and `friL` (last Friday);
+/// - `?` means `*`, `fri-sun` is a range, and `1/2` in the weekday field runs through Sunday.
+namespace kron.cron
+
+@derive(Eq, Show)
+pub struct Cron {
+    /// Minute, hour and month, on any day.
+    priv time: schedule.CronSchedule
+    /// The plain days of the month, if there are any.
+    priv dates: Option<schedule.CronSchedule> = .None
+    /// `L`.
+    priv is_last_day: bool = false
+    /// The days marked `W`.
+    priv nearest: Vec<u8> = []
+    /// The plain weekdays, if there are any.
+    priv weekdays: Option<schedule.CronSchedule> = .None
+    /// `fri#2` as (Friday, 2); `friL` as (Friday, 0).
+    priv nth_weekdays: Vec<(schedule.CronSchedule, u8)> = []
+    priv any_date: bool
+    priv any_weekday: bool
+}
+
+pub fn parse(text: str) -> Cron fails { kron.Error } {
+    try {
+        parse_fields(text)?
+    } catch {
+        e => fail kron.Error.msg("invalid schedule '$text': ${explain(e)}")
+    }
+}
+
+priv fn parse_fields(text: str) -> Cron fails { schedule.CronError } {
+    let source = std.text.ascii_lower_str(text.trim()).replace("?", "*")
+    // An alias prints as the five fields it stands for.
+    if source.starts_with("@") { source = "${schedule.CronSchedule.parse(source)?}" }
+    let fields = source.split_whitespace()
+    if fields.len() != 5 { fail schedule.CronError { kind: .WrongFieldCount } }
+    let month = fields[3].clone()
+    let c = Cron {
+        time: schedule.CronSchedule.parse("${fields[0]} ${fields[1]} * $month *")?
+        any_date: fields[2] == "*", any_weekday: fields[4] == "*"
+    }
+
+    let dates: Vec<str> = []
+    for item in fields[2].split(",") {
+        if item == "l" {
+            c.is_last_day = true
+        } else if item.ends_with("w") {
+            let day = std.num.parse_u64(item[..item.len() - 1]) ?? fail schedule.CronError { kind: .InvalidSyntax, field: .DayOfMonth }
+            if day < 1 || day > 31 { fail schedule.CronError { kind: .OutOfRange, field: .DayOfMonth } }
+            c.nearest.push(day.to_u8())
+        } else {
+            dates.push(item.clone())
+        }
+    }
+    if !dates.is_empty() {
+        // "30 February" is fine if another part of the schedule can still fire.
+        let has_other_days = !c.any_weekday || c.is_last_day || !c.nearest.is_empty()
+        c.dates = match try schedule.CronSchedule.parse("* * ${std.text.join(dates, ",")} $month *") {
+            .Ok(plain) => .Some(plain)
+            .Err(e) => if e.kind is .ImpossibleDate && has_other_days { .None } else { fail e }
+        }
+    }
+
+    let weekdays: Vec<str> = []
+    for item in fields[4].split(",") {
+        if (try item.split_once("#")).ok() is .Some(parts) {
+            let n = if parts.after == "l" { 0 } else { std.num.parse_u64(parts.after) ?? 9 }
+            if n > 5 || parts.after == "0" { fail schedule.CronError { kind: .OutOfRange, field: .DayOfWeek } }
+            c.nth_weekdays.push((parse_weekdays(parts.before)?, n.to_u8()))
+        } else if item.ends_with("l") {
+            c.nth_weekdays.push((parse_weekdays(item[..item.len() - 1])?, 0))
+        } else {
+            weekdays.push(item.clone())
+        }
+    }
+    if !weekdays.is_empty() { c.weekdays = .Some(parse_weekdays(std.text.join(weekdays, ","))?) }
+    c
+}
+
+/// A plain weekday field, with croner's reading of `-sun` (7) and `1/2` (`1-7/2`).
+priv fn parse_weekdays(field: str) -> schedule.CronSchedule fails { schedule.CronError } {
+    let items: Vec<str> = []
+    for item in field.replace("-sun", "-7").split(",") {
+        let is_open_step = item.contains("/") && !item.contains("-") && !item.starts_with("*")
+        items.push(if is_open_step { item.replace("/", "-7/") } else { item.clone() })
+    }
+    schedule.CronSchedule.parse("* * * * ${std.text.join(items, ",")}")?
+}
+
+/// Whether the schedule fires in the minute `at` is in.
+pub fn Cron.matches(c: Cron, at: std.time.DateTime) -> bool {
+    if !c.time.matches(at) { return false }
+    if c.any_date { return c.matches_weekday(at) }
+    c.matches_date(at) || (!c.any_weekday && c.matches_weekday(at))
+}
+
+priv fn is_match(s: Option<schedule.CronSchedule>, at: std.time.DateTime) -> bool {
+    if s is .Some(plain) { plain.matches(at) } else { false }
+}
+
+priv fn Cron.matches_date(c: Cron, at: std.time.DateTime) -> bool {
+    if is_match(c.dates, at) { return true }
+    if c.is_last_day && at.date.day == std.time.days_in_month(at.date.year, at.date.month) { return true }
+    // `W`: the day itself on a weekday; Friday for a Saturday, Monday for a Sunday.
+    let marked = match std.time.weekday(at.date) {
+        .Sat | .Sun => return false
+        .Mon => [at.date, std.time.add_days(at.date, -1)]
+        .Fri => [at.date, std.time.add_days(at.date, 1)]
+        _ => [at.date, at.date]
+    }
+    c.nearest.any { day => day == marked[0].day || day == marked[1].day }
+}
+
+priv fn Cron.matches_weekday(c: Cron, at: std.time.DateTime) -> bool {
+    if is_match(c.weekdays, at) { return true }
+    let nth = (at.date.day - 1) / 7 + 1
+    let is_last = at.date.day + 7 > std.time.days_in_month(at.date.year, at.date.month)
+    c.nth_weekdays.any { w => w.0.matches(at) && (if w.1 == 0 { is_last } else { w.1 == nth }) }
+}
+
+priv fn explain(e: schedule.CronError) -> str {
+    let field = match e.field {
+        .Expression => "expression"
+        .Minute => "minute"
+        .Hour => "hour"
+        .DayOfMonth => "day of month"
+        .Month => "month"
+        .DayOfWeek => "day of week"
+    }
+    match e.kind {
+        .Empty | .WrongFieldCount => "expected five cron fields (minute hour day month weekday) or an alias like @daily"
+        .TooLong => "expression is too long"
+        .UnknownPreset => "unknown alias; use @hourly, @daily, @weekly, @monthly or @yearly"
+        .EmptyItem => "$field has an empty list item"
+        .InvalidSyntax => "$field is not valid cron syntax"
+        .OutOfRange => "$field is out of range"
+        .ReversedRange => "$field range runs backwards"
+        .InvalidStep => "$field step must be 1 or more"
+        .ImpossibleDate => "that date never occurs"
+    }
+}

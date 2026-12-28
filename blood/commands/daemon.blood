@@ -1,0 +1,257 @@
+/// `daemon`: process lifecycle and service installation.
+///
+/// A running daemon holds an exclusive lock on its PID file for its whole lifetime. "Is it running?"
+/// is answered by probing that lock, never by trusting the PID in the file (which may be stale and
+/// now belong to another process).
+namespace kron.commands.daemon
+
+pub fn execute(paths: kron.config.Paths, command: kron.cli.DaemonCommand)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.sys.Threads, kron.native.Libc,
+    } fails { kron.Error } {
+    match command {
+        .Start(foreground) => if foreground { run_foreground(paths)? } else { start_background(paths)? }
+        .Stop => stop(paths)?
+        .Restart => restart(paths)?
+        .Install => install(paths)?
+        .Uninstall => uninstall()?
+        .Status => status(paths)?
+    }
+}
+
+priv const SIGHUP: i32 = 1
+priv const SIGTERM: i32 = 15
+
+priv fn read_pid(path: str) -> Option<u64> needs { std.sys.Fs } {
+    (try std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim())).ok()
+}
+
+/// PID of the live daemon, if one holds the PID-file lock.
+pub fn running_pid(paths: kron.config.Paths) -> Option<u64> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(paths.pid(), .Read) ?? return .None
+    let probe = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    // Got it: nobody holds the exclusive lock; the file is stale.
+    if probe.is_ok() { .None } else { read_pid(paths.pid()) }
+}
+
+priv fn signal(pid: u64, number: i32) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid, number)).is_ok()
+}
+
+/// Ask a running daemon to reload job configs, and say so if one was told.
+pub fn notify_daemon(paths: kron.config.Paths) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let .Some(pid) = running_pid(paths) else { return }
+    if signal(pid, SIGHUP) { kron.say("  Daemon notified (config reloaded)\n")? }
+}
+
+priv fn status(paths: kron.config.Paths) needs { std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    kron.say(if running_pid(paths) is .Some(pid) { "kron daemon is running (pid $pid).\n" } else { "kron daemon is not running.\n" })?
+}
+
+priv fn stop(paths: kron.config.Paths) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let pid = running_pid(paths) ?? fail kron.Error.msg("no running daemon found — is the daemon running?")
+    if !signal(pid, SIGTERM) { fail kron.Error.msg("failed to stop daemon (pid $pid)") }
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while running_pid(paths) is .Some(_) {
+        if std.sys.Clock.now() > deadline { fail kron.Error.msg("daemon (pid $pid) did not exit within 10s") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    kron.say("kron daemon stopped (pid $pid).\n")?
+}
+
+priv fn restart(paths: kron.config.Paths) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    if running_pid(paths) is .Some(_) { stop(paths)? } else { kron.say("No running daemon found, starting fresh.\n")? }
+    start_background(paths)?
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code(code) => "exit status: $code"
+        .Signal(number) => "signal: $number"
+        .Unknown => "unknown status"
+    }
+}
+
+priv fn self_path() -> str needs { std.sys.Process } fails { kron.Error } {
+    std.sys.Process.self_path() catch { e => fail kron.Error.from_io(e) }
+}
+
+priv fn start_background(paths: kron.config.Paths) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    if running_pid(paths) is .Some(pid) {
+        fail kron.Error.msg("kron daemon is already running (pid $pid). Stop it first with 'kron daemon stop'.")
+    }
+    kron.config.private_dir(paths.data_dir)?
+    let log = paths.log()
+    let command = std.sys.command(self_path()?)
+    command.args = ["daemon", "start", "--foreground"]
+    let to_log = std.sys.Stream.File { path: log.clone() }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: to_log.clone(), stderr: to_log, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch {
+        e => fail kron.Error.from_io(e).context("failed to start daemon process")
+    }
+    let pid = child.pid()
+    let failure = await_start(paths, mut child, pid.to_u64(), log)
+    match move child.detach() {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move e
+            kept.abort()
+        }
+    }
+    if failure is .Some(e) { fail e }
+    kron.say("kron daemon started (pid $pid)\n  Logs: $log\n  Stop with: kron daemon stop\n")?
+}
+
+/// Waits for the child to take the lock and write its own PID; answers what went wrong if it didn't.
+priv fn await_start(paths: kron.config.Paths, mut child: std.sys.IoChild, pid: u64, log: str) -> Option<kron.Error>
+    needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while read_pid(paths.pid()) != .Some(pid) {
+        match move try child.try_wait() {
+            .Ok(.Some(exit)) => return .Some(kron.Error.msg("daemon failed to start (${exit_text(exit)}); see $log"))
+            .Ok(.None) => ()
+            .Err(e) => return .Some(kron.Error.from_io(e))
+        }
+        if std.sys.Clock.now() > deadline { return .Some(kron.Error.msg("daemon did not start within 3s; see $log")) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    .None
+}
+
+/// Becomes the daemon: takes the PID-file lock and runs the scheduler until it is told to stop.
+priv fn run_foreground(paths: kron.config.Paths)
+    needs {
+        std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Random,
+        std.sys.Signals, std.sys.Stdio, std.sys.Threads, kron.native.Libc,
+    } fails { kron.Error } {
+    let pid_path = paths.pid()
+    kron.config.private_dir(paths.data_dir)?
+    let lock = std.sys.Fs.open(pid_path, .ReadWriteCreate) catch {
+        e => fail kron.Error.from_io(e).context("failed to open pid file $pid_path")
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+        let pid = (std.sys.Fs.read_text(pid_path) ?? "").trim()
+        fail kron.Error.msg("kron daemon is already running (pid $pid). Stop it first with 'kron daemon stop'.")
+    }
+    // A closed log pipe must not end the daemon.
+    std.sys.Process.ignore_sigpipe()
+    let pid = std.sys.Process.pid()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail kron.Error.from_io(e) }
+    if (try announce(paths, lock, pid)) is .Err(e) {
+        signals.close() ?? ()
+        fail e
+    }
+    kron.scheduler.run(paths, move signals, { =>
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(pid_path)) ?? ()
+        std.sys.Stdio.write_out("kron daemon stopped.\n") ?? ()
+    }) catch {
+        e => fail kron.Error.from_io(e)
+    }
+}
+
+/// Puts this process's PID in the locked file and brings the history up to date.
+priv fn announce(paths: kron.config.Paths, lock: std.os.Fd, pid: u32)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kron.Error } {
+    try {
+        std.sys.Fs.truncate(lock, 0)?
+        std.sys.Fs.write_all(lock, "$pid\n")?
+        std.sys.Fs.sync(lock, .Ordered)?
+    } catch { e => fail kron.Error.from_io(e) }
+    let store = kron.store.Store.open(paths.db()) catch { e => fail e.context("failed to open database") }
+    store.close()
+    kron.say("kron daemon started (pid $pid). Press Ctrl+C to stop.\n")?
+}
+
+priv fn run_checked(program: str, args: Vec<str>) needs { std.sys.Process } fails { kron.Error } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    let output = std.sys.Process.run_status(command) catch {
+        e => fail kron.Error.from_io(e).context("failed to run $program")
+    }
+    if !(output.status is .Code(0)) {
+        fail kron.Error.msg("$program ${std.text.join(args, " ")} failed: ${output.stderr}")
+    }
+}
+
+priv const LAUNCHD_LABEL: str = "com.kron.scheduler"
+
+/// Where the service definition lives: a systemd user unit, or a launchd agent.
+priv fn service_path() -> str needs { std.sys.Env } fails { kron.Error } {
+    let home = kron.config.home_dir()?
+    std.path.join(home, if std.os.target() is .MacOs { "Library/LaunchAgents/$LAUNCHD_LABEL.plist" } else { ".config/systemd/user/kron.service" })
+}
+
+/// Type=notify + WatchdogSec: the daemon reports READY and pings every 15s.
+priv fn systemd_unit(exe: str) -> str {
+    "[Unit]\nDescription=kron - cron replacement with built-in observability\nAfter=network.target\nStartLimitIntervalSec=120\nStartLimitBurst=5\n\n[Service]\nType=notify\nExecStart=$exe daemon start --foreground\nRestart=always\nRestartSec=5\nWatchdogSec=30\n\n[Install]\nWantedBy=default.target\n"
+}
+
+priv fn launchd_plist(exe: str, log: str) -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>Label</key>
+        <string>$LAUNCHD_LABEL</string>
+        <key>ProgramArguments</key>
+        <array>
+            <string>$exe</string>
+            <string>daemon</string>
+            <string>start</string>
+            <string>--foreground</string>
+        </array>
+        <key>RunAtLoad</key>
+        <true/>
+        <key>KeepAlive</key>
+        <true/>
+        <key>StandardOutPath</key>
+        <string>$log</string>
+        <key>StandardErrorPath</key>
+        <string>$log</string>
+    </dict>
+    </plist>
+
+    """
+}
+
+priv fn install(paths: kron.config.Paths)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let exe = self_path()?
+    let path = service_path()?
+    let is_mac = std.os.target() is .MacOs
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, if is_mac { launchd_plist(exe, paths.log()) } else { systemd_unit(exe) })?
+    } catch { e => fail kron.Error.from_io(e) }
+    if is_mac {
+        run_checked("launchctl", ["load", path.clone()])?
+    } else {
+        run_checked("systemctl", ["--user", "daemon-reload"])?
+        run_checked("systemctl", ["--user", "enable", "kron"])?
+        run_checked("systemctl", ["--user", "start", "kron"])?
+    }
+    let kind = if is_mac { "Plist" } else { "Service" }
+    kron.say("kron service installed and started.\n  $kind file: $path\n  Check status: kron daemon status\n")?
+}
+
+priv fn uninstall() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kron.Error } {
+    let path = service_path()?
+    if std.os.target() is .MacOs {
+        if std.sys.Fs.exists(path) ?? false {
+            run_checked("launchctl", ["unload", path.clone()]) ?? ()
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(path)) catch { e => fail kron.Error.from_io(e) }
+        }
+    } else {
+        run_checked("systemctl", ["--user", "stop", "kron"]) ?? ()
+        run_checked("systemctl", ["--user", "disable", "kron"]) ?? ()
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(path)) ?? ()
+        run_checked("systemctl", ["--user", "daemon-reload"])?
+    }
+    kron.say("kron service uninstalled.\n")?
+}

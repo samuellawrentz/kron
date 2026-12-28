@@ -1,0 +1,79 @@
+/// Parse the user's crontab for `kron import`.
+namespace kron.crontab
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub schedule: str
+    pub command: str
+    pub comment: Option<str>
+}
+
+priv fn expand_special(keyword: str) -> Option<str> {
+    match keyword {
+        "@yearly" | "@annually" => .Some("0 0 1 1 *")
+        "@monthly" => .Some("0 0 1 * *")
+        "@weekly" => .Some("0 0 * * 0")
+        "@daily" | "@midnight" => .Some("0 0 * * *")
+        "@hourly" => .Some("0 * * * *")
+        _ => .None
+    }
+}
+
+/// Parse crontab text. Skips blanks, comments, `KEY=value` lines, and `@reboot` (no periodic
+/// equivalent).
+pub fn parse(contents: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in contents.lines() {
+        if parse_line(line.trim()) is .Some(entry) { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn parse_line(line: str) -> Option<Entry> {
+    let words = line.split_whitespace()
+    if words.is_empty() || words[0].starts_with("#") || words[0].contains("=") { return .None }
+    let schedule = ""
+    let rest = ""
+    if words[0].starts_with("@") {
+        let .Some(expanded) = expand_special(words[0]) else { return .None }
+        schedule = expanded
+        rest = line[words[0].len()..].clone()
+    } else {
+        // The 5 schedule fields, with any whitespace between them; the command is kept verbatim.
+        if words.len() < 6 { return .None }
+        schedule = std.text.join(words.slice(0, 5), " ")
+        let at: u64 = 0
+        for i in 0..5 { at = (line.find_from(words[i], at) ?? at) + words[i].len() }
+        rest = line[at..].clone()
+    }
+    let (command, comment) = split_inline_comment(rest.trim())
+    if command.is_empty() { .None } else { .Some(Entry { schedule, command, comment }) }
+}
+
+/// Split on the first ` #` outside quotes into (command, comment).
+priv fn split_inline_comment(text: str) -> (str, Option<str>) {
+    let in_single = false
+    let in_double = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\'' && !in_double { in_single = !in_single }
+        if c == '"' && !in_single { in_double = !in_double }
+        if c == '#' && !in_single && !in_double && i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') {
+            let comment = text[i + 1..].trim()
+            return (text[..i].trim(), if comment.is_empty() { .None } else { .Some(comment) })
+        }
+    }
+    (text.trim(), .None)
+}
+
+/// `crontab -l` for the current user; empty if they have none.
+pub fn read_system() -> str needs { std.sys.Process } fails { kron.Error } {
+    let command = std.sys.command("crontab")
+    command.args.push("-l")
+    let output = std.sys.Process.run_status(command) catch {
+        e => fail kron.Error.from_io(e).context("failed to run 'crontab -l'")
+    }
+    if output.status is .Code(0) { return output.stdout.clone() }
+    if output.stderr.contains("no crontab for") { return "" }
+    fail kron.Error.msg("crontab -l failed: ${output.stderr}")
+}
